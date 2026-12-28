@@ -1196,17 +1196,18 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                         ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                         caps, sizeof(caps));
                     printf("[+] Sent LC3+SBC stream_audio caps 16k/64kbps (%zu bytes), err=%d\n", sizeof(caps), err);
-                } else if (sub == 2) { /* start_streaming */
-                    printf("[*] stream_audio start raw:");
-                    for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
-                    printf("\n");
-                    uint8_t codec = GLASS_AUDIO_CODEC_LC3;
-                    uint16_t fbytes = 40;
-                    if (buffer_size >= 3 && buffer[2] == 1) codec = GLASS_AUDIO_CODEC_SBC;
-                    if (buffer_size >= 8) {
-                        uint16_t fb = (uint16_t)(buffer[6] | (buffer[7] << 8));
-                        if (fb >= 20 && fb <= 400) fbytes = fb;
+                } else if (sub == 2) { /* start_streaming TLV: 1d 02 <cnt> 01 <codec> ... */
+                    uint8_t codec = GLASS_AUDIO_CODEC_SBC;
+                    uint16_t fbytes = 0;
+                    if (buffer_size >= 5 && buffer[3] == 1) {
+                        codec = (buffer[4] == 2) ? GLASS_AUDIO_CODEC_LC3 : GLASS_AUDIO_CODEC_SBC;
                     }
+                    /* Scan TLV param 5 (frame_bytes u16 LE) if present */
+                    if (buffer_size >= 18 && buffer[15] == 5) {
+                        fbytes = (uint16_t)(buffer[16] | (buffer[17] << 8));
+                    }
+                    printf("[+] stream_audio start parsed: codec=%u (%s) fbytes=%u\n",
+                           codec, codec == GLASS_AUDIO_CODEC_LC3 ? "LC3" : "SBC", fbytes);
                     glass_audio_start_playback_codec(codec, 16000, fbytes);
                     set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
                     /* Immediately notify buffer_update so Muse starts pushing SBC frames */
@@ -1245,8 +1246,10 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 uint8_t dtype = buffer[1];
                 uint16_t fbytes = (buffer_size >= 7) ? (uint16_t)(buffer[5] | (buffer[6] << 8)) : 0;
                 printf("[+] MG playback change_data_type=%u fbytes=%u (%u B)\n", dtype, fbytes, buffer_size);
-                if (dtype == 2 && fbytes >= 20 && fbytes <= 400) {
+                if (dtype == 2) {
                     glass_audio_start_playback_codec(GLASS_AUDIO_CODEC_LC3, 16000, fbytes);
+                } else if (dtype == 1) {
+                    glass_audio_start_playback_codec(GLASS_AUDIO_CODEC_SBC, 16000, fbytes);
                 }
             } else if (buffer_size >= 1 && buffer[0] == 34) {
                 if (buffer_size >= 2 && buffer[1] == 0) {
