@@ -685,49 +685,87 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             }
             c.restore();
 
-            /* Clean sleek bottom glowing state edge bar (replaces halo & removes debug text!) */
-            float barH = (st == STATE_RESPONDING) ? (6f + vl * 10f) :
-                         (st == STATE_LISTENING) ? (7f + pulse * 5f) :
-                         (st == STATE_THINKING || st == STATE_ERROR || st == STATE_ADVERTISING) ? (5f + pulse * 3f) : 4f;
-            float glowH = barH + 18f;
-            /* Soft upward edge glow along the entire bottom frame */
+            /* Living flowing wave aura along the bottom edge */
+            float baseH = (st == STATE_RESPONDING) ? (10f + vl * 18f) :
+                          (st == STATE_LISTENING) ? (10f + pulse * 8f) :
+                          (st == STATE_THINKING) ? (8f + pulse * 5f) : 6f;
+            float waveAmp = (st == STATE_RESPONDING) ? (8f + vl * 18f) :
+                            (st == STATE_LISTENING) ? (7f + pulse * 6f) :
+                            (st == STATE_THINKING) ? 6f :
+                            (st == STATE_ERROR || st == STATE_ADVERTISING) ? 5f : 3.5f;
+            float waveFreq = (st == STATE_THINKING) ? 3.2f : (st == STATE_RESPONDING ? 4.0f : 2.2f);
+            float waveSpeed = (st == STATE_RESPONDING) ? 7.5f : (st == STATE_LISTENING ? 5.0f : (st == STATE_THINKING ? 4.5f : 2.2f));
+            float tSec = (now % 100000L) / 1000f;
+
+            /* Back soft translucent wave layer */
+            Path waveBack = new Path();
+            waveBack.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH - 12f
+                    - (float)Math.sin(u * Math.PI * waveFreq + tSec * waveSpeed * 0.7f) * waveAmp * 1.15f
+                    - (float)Math.sin(u * Math.PI * (waveFreq * 1.7f) - tSec * waveSpeed * 0.5f) * (waveAmp * 0.45f);
+                waveBack.lineTo(x, wy);
+            }
+            waveBack.lineTo(w, h);
+            waveBack.close();
             mPaint.setShader(new android.graphics.LinearGradient(
-                0, h - glowH, 0, h,
-                new int[] { Color.argb(0, r, g, b), Color.argb(170, r, g, b), Color.argb(255, r, g, b) },
-                new float[] { 0f, 0.72f, 1f },
+                0, h - baseH - waveAmp * 2.2f - 14f, 0, h,
+                new int[] { Color.argb(0, r, g, b), Color.argb(120, r, g, b), Color.argb(200, r, g, b) },
+                new float[] { 0f, 0.55f, 1f },
                 Shader.TileMode.CLAMP));
-            c.drawRect(0, h - glowH, w, h, mPaint);
+            c.drawPath(waveBack, mPaint);
             mPaint.setShader(null);
 
-            /* Bright solid core line */
-            mPaint.setColor(Color.rgb(r, g, b));
-            c.drawRect(0, h - barH, w, h, mPaint);
-
-            /* Animated scanning dot/pulse along bottom bar when thinking/listening */
-            if (st == STATE_THINKING) {
-                float sx = (float)(0.5 + 0.5 * Math.sin(phase * 3.0)) * (w - 120f);
-                mPaint.setColor(Color.argb(230, 240, 200, 255));
-                mRect.set(sx, h - barH - 2f, sx + 120f, h);
-                c.drawRoundRect(mRect, 4, 4, mPaint);
-            } else if (st == STATE_LISTENING) {
-                float halfW = (w * 0.28f) + pulse * (w * 0.16f);
-                mPaint.setColor(Color.argb(230, 170, 255, 200));
-                mRect.set(w / 2f - halfW, h - barH - 2f, w / 2f + halfW, h);
-                c.drawRoundRect(mRect, 4, 4, mPaint);
+            /* Foreground bright crisp wave ribbon */
+            Path waveFront = new Path();
+            waveFront.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.1f) + tSec * waveSpeed * 1.2f) * (waveAmp * 0.35f);
+                waveFront.lineTo(x, wy);
             }
+            waveFront.lineTo(w, h);
+            waveFront.close();
+            mPaint.setColor(Color.argb(235, r, g, b));
+            c.drawPath(waveFront, mPaint);
 
-            /* Only show text status for non-full-screen built-in mode or transient states */
-            if (!hasFullAvatar || st == STATE_ADVERTISING || st == STATE_CONFIRM || st == STATE_ERROR || st == STATE_CAMERA) {
-                mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-                mPaint.setTextAlign(Paint.Align.CENTER);
-                mPaint.setColor(Color.argb(235, 255, 255, 255));
-                mPaint.setTextSize(26f);
-                c.drawText(title, w / 2f, h - glowH - 14f, mPaint);
+            /* Subtle glowing crest line on top of foreground wave */
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setStrokeWidth(2.5f);
+            mPaint.setColor(Color.argb(230, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90)));
+            Path crest = new Path();
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.1f) + tSec * waveSpeed * 1.2f) * (waveAmp * 0.35f);
+                if (x == 0) crest.moveTo(x, wy);
+                else crest.lineTo(x, wy);
             }
+            c.drawPath(crest, mPaint);
+            mPaint.setStyle(Paint.Style.FILL);
 
-            /* Minimal corner battery % only (top-left CUSTOM IMG text removed!) */
+            /* Small clean minimalist status label in top-left corner */
+            String shortState = (st == STATE_ADVERTISING) ? "PAIRING" :
+                                (st == STATE_CONFIRM) ? "PRESS CAMERA" :
+                                (st == STATE_LISTENING) ? "LISTENING" :
+                                (st == STATE_THINKING) ? "THINKING" :
+                                (st == STATE_RESPONDING) ? "SPEAKING" :
+                                (st == STATE_DONE) ? "DONE" :
+                                (st == STATE_ERROR) ? "ERROR" :
+                                (st == STATE_CAMERA) ? "CAMERA" : "READY";
+            mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            mPaint.setTextSize(15f);
+            mPaint.setTextAlign(Paint.Align.LEFT);
+            mPaint.setColor(Color.argb(220, Math.min(255, r + 70), Math.min(255, g + 70), Math.min(255, b + 70)));
+            c.drawText(shortState, 18, 28, mPaint);
+
+            /* Minimal corner battery % */
             mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-            mPaint.setTextSize(16f);
+            mPaint.setTextSize(15f);
             mPaint.setTextAlign(Paint.Align.RIGHT);
             mPaint.setColor(Color.argb(170, 150, 255, 185));
             c.drawText(mBatt + "%", w - 18, 28, mPaint);
