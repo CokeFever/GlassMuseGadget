@@ -1218,40 +1218,63 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             } else if (buffer_size >= 2 && buffer[0] == 29) { /* mg_command_stream_audio */
                 uint8_t sub = buffer[1];
                 printf("[+] MG stream_audio sub=%u (%u B)\n", sub, buffer_size);
-                if (sub == 0) { /* request_capabilities -> LC3 + SBC @ 64 kbps, 64KB buffer window */
+                if (sub == 0) { /* request_capabilities -> LC3 (19) + SBC (1) @ 64 kbps, 64KB window */
                     const uint8_t caps[] = {
                         29, 1, 5,                       /* cmd=29, report_capabilities(1), count=5 */
-                        1, 2, 2, 1,                     /* codecs: count=2, LC3(2) preferred, SBC(1) fallback */
+                        1, 2, 19, 1,                    /* codecs: count=2, mg_data_type_audio_lc3(19) preferred, SBC(1) fallback */
                         2, 0x00, 0x00, 0x01, 0x00,      /* buffer_size: 65536 (u32 LE, smooth credit window) */
                         3, 1, 0x80, 0x3e, 0x00, 0x00,   /* sample_rates: count=1, 16000 Hz (u32 LE) */
-                        4, 0x40, 0x00,                  /* max_bitrate: 64 kbps (u16 LE, required for 60 kbps SBC!) */
+                        4, 0x40, 0x00,                  /* max_bitrate: 64 kbps (u16 LE, allows LC3 32k & SBC 60k) */
                         5, 1                            /* max_channels: 1 (mono) */
                     };
                     int err = att_server_notify(g_con_handle,
                         ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                         caps, sizeof(caps));
-                    printf("[+] Sent LC3+SBC stream_audio caps 16k/64kbps/64KB (%zu bytes), err=%d\n", sizeof(caps), err);
-                } else if (sub == 2) { /* start_streaming TLV: 1d 02 <cnt> 01 <codec> ... */
+                    printf("[+] Sent LC3(19)+SBC(1) stream_audio caps 16k/64kbps/64KB (%zu bytes), err=%d\n", sizeof(caps), err);
+                } else if (sub == 2) { /* start_streaming TLV: 1d 02 <cnt> (param, val)... */
                     uint8_t codec = GLASS_AUDIO_CODEC_SBC;
+                    uint8_t raw_codec = 1;
+                    uint32_t srate = 16000;
+                    uint16_t bitrate = 0;
+                    uint8_t ch = 1;
                     uint16_t fbytes = 0;
-                    if (buffer_size >= 5 && buffer[3] == 1) {
-                        codec = (buffer[4] == 2) ? GLASS_AUDIO_CODEC_LC3 : GLASS_AUDIO_CODEC_SBC;
+                    if (buffer_size >= 3) {
+                        uint8_t cnt = buffer[2];
+                        uint16_t pos = 3;
+                        for (uint8_t i = 0; i < cnt && pos < buffer_size; i++) {
+                            uint8_t p = buffer[pos++];
+                            if (p == 1 && pos < buffer_size) { /* codec: u8 */
+                                raw_codec = buffer[pos++];
+                                codec = (raw_codec == 19) ? GLASS_AUDIO_CODEC_LC3 : GLASS_AUDIO_CODEC_SBC;
+                            } else if (p == 2 && pos + 4 <= buffer_size) { /* sample_rate: u32 LE */
+                                srate = (uint32_t)buffer[pos] | ((uint32_t)buffer[pos+1] << 8) |
+                                        ((uint32_t)buffer[pos+2] << 16) | ((uint32_t)buffer[pos+3] << 24);
+                                pos += 4;
+                            } else if (p == 3 && pos + 2 <= buffer_size) { /* bitrate: u16 LE */
+                                bitrate = (uint16_t)(buffer[pos] | (buffer[pos+1] << 8));
+                                pos += 2;
+                            } else if (p == 4 && pos < buffer_size) { /* channels: u8 */
+                                ch = buffer[pos++];
+                            } else if (p == 5 && pos + 2 <= buffer_size) { /* frame_size: u16 LE */
+                                fbytes = (uint16_t)(buffer[pos] | (buffer[pos+1] << 8));
+                                pos += 2;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    /* Scan TLV param 5 (frame_bytes u16 LE) if present */
-                    if (buffer_size >= 18 && buffer[15] == 5) {
-                        fbytes = (uint16_t)(buffer[16] | (buffer[17] << 8));
-                    }
-                    printf("[+] stream_audio start parsed: codec=%u (%s) fbytes=%u\n",
-                           codec, codec == GLASS_AUDIO_CODEC_LC3 ? "LC3" : "SBC", fbytes);
+                    printf("[+] stream_audio start TLV: raw_codec=%u (%s) rate=%u bitrate=%ukbps ch=%u fbytes=%u\n",
+                           raw_codec, codec == GLASS_AUDIO_CODEC_LC3 ? "LC3" : "SBC",
+                           srate, bitrate, ch, fbytes);
                     ble_request_fast_link("playback_start");
-                    glass_audio_start_playback_codec(codec, 16000, fbytes);
+                    glass_audio_start_playback_codec(codec, srate, fbytes);
                     set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
                     /* Reliably notify buffer_update (via coalesced ctrl_q) so phone never stalls! */
                     ctrl_q_push_buf_update(glass_audio_playback_free_bytes(), 0);
                     ctrl_q_flush();
                     g_last_buf_upd_ms = now_ms();
                 } else if (sub == 3) { /* stop_streaming */
-                    printf("[*] Playback finished: %u SBC bytes received\n",
+                    printf("[*] Playback finished: %u bytes received\n",
                            glass_audio_playback_received_bytes());
                     glass_audio_stop_playback();
                     const uint8_t end_pkt[] = { 29, 3, 0 };
@@ -1271,9 +1294,9 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 uint8_t dtype = buffer[1];
                 uint16_t fbytes = (buffer_size >= 7) ? (uint16_t)(buffer[5] | (buffer[6] << 8)) : 0;
                 printf("[+] MG playback change_data_type=%u fbytes=%u (%u B)\n", dtype, fbytes, buffer_size);
-                if (dtype == 2) {
+                if (dtype == 19) { /* mg_data_type_audio_lc3 */
                     glass_audio_start_playback_codec(GLASS_AUDIO_CODEC_LC3, 16000, fbytes);
-                } else if (dtype == 1) {
+                } else if (dtype == 1) { /* mg_data_type_audio_sbc */
                     glass_audio_start_playback_codec(GLASS_AUDIO_CODEC_SBC, 16000, fbytes);
                 }
             } else if (buffer_size >= 1 && buffer[0] == 34) {
