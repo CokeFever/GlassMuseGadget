@@ -70,12 +70,19 @@ static uint32_t audio_now_ms(void) {
 static uint8_t g_dec_buf[2048];
 static size_t g_dec_len = 0;
 static bool g_logged_dec_fmt = false;
+static uint32_t g_play_start_ms = 0;
 static int g_pcm_udp_fd = -1;
 static struct sockaddr_in g_pcm_udp_addr;
 
+/* Batch decoded 16kHz PCM into ~40ms chunks (640 samples = 1280B) to cut UDP/GC overhead 5-8x */
+#define PCM_TX_BATCH_SAMPLES 640
+static int16_t g_pcm_tx_buf[PCM_TX_BATCH_SAMPLES];
+static int g_pcm_tx_len = 0;
+
 /* ---- UDP stream to MuseAvatar.apk 48kHz AudioTrack ---------------------- */
 
-static void udp_send_pcm(const int16_t *pcm, int samples) {
+static void udp_flush_pcm(void) {
+    if (g_pcm_tx_len <= 0) return;
     if (g_pcm_udp_fd < 0) {
         g_pcm_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
         memset(&g_pcm_udp_addr, 0, sizeof(g_pcm_udp_addr));
@@ -83,9 +90,19 @@ static void udp_send_pcm(const int16_t *pcm, int samples) {
         g_pcm_udp_addr.sin_port = htons(49998);
         g_pcm_udp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
-    if (g_pcm_udp_fd >= 0 && samples > 0) {
-        sendto(g_pcm_udp_fd, pcm, (size_t)samples * 2, 0,
+    if (g_pcm_udp_fd >= 0) {
+        sendto(g_pcm_udp_fd, g_pcm_tx_buf, (size_t)g_pcm_tx_len * 2, 0,
                (struct sockaddr *)&g_pcm_udp_addr, sizeof(g_pcm_udp_addr));
+    }
+    g_pcm_tx_len = 0;
+}
+
+static void udp_send_pcm(const int16_t *pcm, int samples) {
+    for (int i = 0; i < samples; i++) {
+        g_pcm_tx_buf[g_pcm_tx_len++] = pcm[i];
+        if (g_pcm_tx_len >= PCM_TX_BATCH_SAMPLES) {
+            udp_flush_pcm();
+        }
     }
 }
 
@@ -334,6 +351,8 @@ int glass_audio_start_playback_codec(uint8_t codec, uint32_t sample_rate_hz, uin
 
 void glass_audio_feed_sbc(const uint8_t *data, size_t len) {
     if (g_play_rx_bytes == 0 && len > 0) {
+        g_play_start_ms = audio_now_ms();
+        g_pcm_tx_len = 0;
         printf("[+] First playback chunk: %zu bytes, codec=%s, b0=0x%02x\n",
                len, g_play_codec == GLASS_AUDIO_CODEC_LC3 ? "lc3fx" : "libsbc", data[0]);
     }
@@ -404,11 +423,19 @@ void glass_audio_feed_sbc(const uint8_t *data, size_t len) {
 }
 
 void glass_audio_stop_playback(void) {
+    udp_flush_pcm();
+    if (g_playing && g_play_rx_bytes > 0) {
+        uint32_t dt = audio_now_ms() - g_play_start_ms;
+        uint32_t bps = (dt > 0) ? (uint32_t)(((uint64_t)g_play_rx_bytes * 1000ULL) / dt) : 0;
+        printf("[*] Playback throughput: %u B in %u ms (%u B/s, %.1f kbps)\n",
+               g_play_rx_bytes, dt, bps, (double)bps * 8.0 / 1000.0);
+    }
     g_playing = false;
     g_dec_len = 0;
 }
 
 void glass_audio_flush_playback(void) {
+    udp_flush_pcm();
     g_dec_len = 0;
     sbc_reset(&g_sbc_dec);
     if (g_play_codec == GLASS_AUDIO_CODEC_LC3) {

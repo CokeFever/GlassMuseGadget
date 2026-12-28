@@ -1203,11 +1203,11 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             } else if (buffer_size >= 2 && buffer[0] == 29) { /* mg_command_stream_audio */
                 uint8_t sub = buffer[1];
                 printf("[+] MG stream_audio sub=%u (%u B)\n", sub, buffer_size);
-                if (sub == 0) { /* request_capabilities -> LC3 + SBC @ 64 kbps (Muse App sends 60 kbps SBC!) */
+                if (sub == 0) { /* request_capabilities -> LC3 + SBC @ 64 kbps, 64KB buffer window */
                     const uint8_t caps[] = {
                         29, 1, 5,                       /* cmd=29, report_capabilities(1), count=5 */
                         1, 2, 2, 1,                     /* codecs: count=2, LC3(2) preferred, SBC(1) fallback */
-                        2, 0x00, 0x80, 0x00, 0x00,      /* buffer_size: 32768 (u32 LE) */
+                        2, 0x00, 0x00, 0x01, 0x00,      /* buffer_size: 65536 (u32 LE, smooth credit window) */
                         3, 1, 0x80, 0x3e, 0x00, 0x00,   /* sample_rates: count=1, 16000 Hz (u32 LE) */
                         4, 0x40, 0x00,                  /* max_bitrate: 64 kbps (u16 LE, required for 60 kbps SBC!) */
                         5, 1                            /* max_channels: 1 (mono) */
@@ -1215,7 +1215,7 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                     int err = att_server_notify(g_con_handle,
                         ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                         caps, sizeof(caps));
-                    printf("[+] Sent LC3+SBC stream_audio caps 16k/64kbps (%zu bytes), err=%d\n", sizeof(caps), err);
+                    printf("[+] Sent LC3+SBC stream_audio caps 16k/64kbps/64KB (%zu bytes), err=%d\n", sizeof(caps), err);
                 } else if (sub == 2) { /* start_streaming TLV: 1d 02 <cnt> 01 <codec> ... */
                     uint8_t codec = GLASS_AUDIO_CODEC_SBC;
                     uint16_t fbytes = 0;
@@ -1313,12 +1313,14 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 glass_video_feed(buffer, buffer_size);
             } else {
                 glass_audio_feed_sbc(buffer, buffer_size);
-                /* Immediately queue coalesced buffer_update so phone streams full speed with ZERO stalls! */
-                if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+                /* Match official Muse Charm 200ms buffer_update cadence (stops uplink BLE 4.0 flooding!) */
+                uint32_t now = now_ms();
+                if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd &&
+                    (g_last_buf_upd_ms == 0 || (now - g_last_buf_upd_ms) >= 200)) {
                     ctrl_q_push_buf_update(glass_audio_playback_free_bytes(),
                                            glass_audio_playback_received_bytes());
                     ctrl_q_flush();
-                    g_last_buf_upd_ms = now_ms();
+                    g_last_buf_upd_ms = now;
                 }
             }
             return 0;
@@ -1361,16 +1363,25 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             }
             break;
 
-        case HCI_EVENT_LE_META:
-            if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
+        case HCI_EVENT_LE_META: {
+            uint8_t subevt = hci_event_le_meta_get_subevent_code(packet);
+            if (subevt == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
                 g_con_handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
                 printf("[+] BLE CONNECTED! handle=0x%04x -> requesting fast 7.5-15ms conn interval!\n", g_con_handle);
                 /* Speed up BLE 4.0 playback & mic 3-4x (fixes starvation after sentence #1!) */
                 gap_request_connection_parameter_update(g_con_handle, 6, 12, 0, 400);
                 mgls_connected(&g_setup, now_ms());
                 mgtp_reset(&g_proof);
+            } else if (subevt == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE) {
+                uint8_t st = hci_subevent_le_connection_update_complete_get_status(packet);
+                uint16_t ci = hci_subevent_le_connection_update_complete_get_conn_interval(packet);
+                uint16_t lat = hci_subevent_le_connection_update_complete_get_conn_latency(packet);
+                uint16_t tmo = hci_subevent_le_connection_update_complete_get_supervision_timeout(packet);
+                printf("[*] BLE conn params updated: status=%u interval=%.2fms latency=%u timeout=%ums\n",
+                       st, ci * 1.25, lat, tmo * 10);
             }
             break;
+        }
 
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             printf("[*] BLE DISCONNECTED (reason=0x%02x)\n",

@@ -424,6 +424,8 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     sock.setSoTimeout(300);
 
                     byte[] pktBuf = new byte[4096];
+                    DatagramPacket pkt = new DatagramPacket(pktBuf, pktBuf.length);
+                    byte[] outBuf = new byte[4096 * up * 2]; /* zero-GC reusable output buffer */
                     ByteArrayOutputStream prebuf = new ByteArrayOutputStream(prebufBytes * 2);
                     boolean playing = false;
                     int silentTicks = 0;
@@ -431,14 +433,13 @@ public class AvatarActivity extends Activity implements SensorEventListener {
 
                     while (mRunning) {
                         try {
-                            DatagramPacket pkt = new DatagramPacket(pktBuf, pktBuf.length);
+                            pkt.setLength(pktBuf.length);
                             sock.receive(pkt);
                             silentTicks = 0;
                             int len = pkt.getLength();
                             if (len < 2) continue;
 
                             int inSamples = len / 2;
-                            byte[] outBuf = new byte[inSamples * up * 2];
                             double sumSq = 0.0;
                             int o = 0;
                             for (int i = 0; i < inSamples; i++) {
