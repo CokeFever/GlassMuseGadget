@@ -1204,7 +1204,14 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
         case ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE:
             printf("[*] MG Control write (%u bytes), cmd=0x%02x\n",
                    buffer_size, buffer_size > 0 ? buffer[0] : 0xff);
-            if (buffer_size >= 1 && buffer[0] == 1) { /* mg_command_start_mic */
+            if (buffer_size < 1) return 0;
+            /* Security gate: only status(10), token_proof(34), and session(0x89, internally gated)
+             * are allowed before token proof matches. Blocks unauthenticated mic/audio/video/HUD access. */
+            if (buffer[0] != 10 && buffer[0] != 34 && buffer[0] != 0x89 && !mgtp_matched(&g_proof)) {
+                printf("[!] Rejected unauthenticated MG cmd=0x%02x (token_proof required)\n", buffer[0]);
+                return 0;
+            }
+            if (buffer[0] == 1) { /* mg_command_start_mic */
                 printf("[+] MG start_mic requested\n");
                 start_mic_streaming();
                 set_hud_state(HUD_STATE_LISTENING, "MIC ACTIVE");
@@ -1349,6 +1356,9 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             return 0;
 
         case ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_VALUE_HANDLE:
+            if (!mgtp_matched(&g_proof)) {
+                return 0;
+            }
             if (glass_video_is_active()) {
                 glass_video_feed(buffer, buffer_size);
             } else {
