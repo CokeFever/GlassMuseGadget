@@ -748,7 +748,7 @@ static void ctrl_q_flush(void) {
 
 static uint32_t g_sbc_ok = 0;
 static uint32_t g_sbc_err = 0;
-static uint8_t g_sbc_pack[4096];
+static uint8_t g_sbc_pack[8192];
 static size_t g_sbc_pack_len = 0;
 static uint32_t g_sbc_pack_last_ms = 0;
 static bool g_pending_stop_mic = false;
@@ -778,7 +778,16 @@ static void flush_sbc_pack(void) {
         g_sbc_pack_len = 0;
         return;
     }
-    size_t chunk = (g_sbc_pack_len > 420) ? 420 : g_sbc_pack_len;
+    /* Per mgcommands.h line 158: live audio notifications MUST contain whole codec frames only! */
+    const size_t frame_sz = 36; /* SBC 16kHz mono bitpool=14 */
+    if (g_sbc_pack_len < frame_sz) {
+        if (!g_pending_stop_mic) return;
+        g_sbc_pack_len = 0;
+        return;
+    }
+    size_t max_bytes = (g_sbc_pack_len > 396) ? 396 : g_sbc_pack_len;
+    size_t chunk = (max_bytes / frame_sz) * frame_sz;
+    if (chunk == 0) return;
     int err = att_server_notify(g_con_handle,
                                 ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_VALUE_HANDLE,
                                 g_sbc_pack, (uint16_t)chunk);
