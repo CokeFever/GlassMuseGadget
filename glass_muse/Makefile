@@ -1,4 +1,5 @@
-NDK := /Users/jack/Library/Android/sdk/ndk/28.2.13676358
+ANDROID_SDK ?= $(HOME)/Library/Android/sdk
+NDK ?= $(ANDROID_SDK)/ndk/28.2.13676358
 CC := $(NDK)/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi21-clang
 
 BTSTACK := ../btstack

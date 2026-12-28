@@ -29,7 +29,7 @@ static struct fb_fix_screeninfo g_finfo;
 static int g_stride_px = FB_W;
 static enum glass_hud_state g_state = HUD_STATE_ADVERTISING;
 static uint8_t g_batt = 100;
-static char g_subtitle[64] = "MuseGadget-2676BA";
+static char g_subtitle[64] = "MuseGadget-XXXXXX";
 static uint32_t g_last_draw_ms = 0;
 
 /* Minimal 5x7 uppercase ASCII bitmap font (covers space, 0-9, A-Z, punctuation) */

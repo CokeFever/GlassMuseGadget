@@ -79,7 +79,7 @@ static uint32_t g_state_since_ms = 0;
 static uint32_t g_last_btn_down_ms = 0;
 static bool g_tx_can_send_requested = false;
 static enum glass_hud_state g_current_hud_state = HUD_STATE_ADVERTISING;
-static char g_current_sub[64] = "MuseGadget-2676BA";
+static char g_current_sub[64] = "MuseGadget-XXXXXX";
 static int g_udp_fd = -1;
 static struct sockaddr_in g_udp_addr;
 static uint32_t g_last_udp_ms = 0;
@@ -444,14 +444,14 @@ static void cb_event(void *ctx, enum mgls_event ev) {
             break;
         case MGLS_EV_UNPAIRED:
             printf("[*] MGLS_EV_UNPAIRED\n");
-            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-XXXXXX");
             mgtp_reset(&g_proof);
             update_advertising();
             break;
         case MGLS_EV_SESSION_ENDED:
             printf("[*] MGLS_EV_SESSION_ENDED\n");
             if (g_con_handle == HCI_CON_HANDLE_INVALID) {
-                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-XXXXXX");
             }
             break;
         default:
@@ -1040,7 +1040,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
                 uint8_t batt = read_glass_battery();
                 printf("[*] Battery level: %u%%\n", batt);
                 glass_hud_set_battery(batt);
-                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-XXXXXX");
                 update_advertising();
                 printf("[+] Broadcasting Muse Gadget BLE advertising!\n");
                 fflush(stdout);
@@ -1073,7 +1073,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             mgds_reset(&g_session, false);
             mgtp_reset(&g_proof);
             glass_video_stop();
-            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-XXXXXX");
             update_advertising();
             break;
 

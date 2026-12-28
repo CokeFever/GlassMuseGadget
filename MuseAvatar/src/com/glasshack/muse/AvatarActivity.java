@@ -48,7 +48,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
 
     private volatile int mState = STATE_ADVERTISING;
     private volatile int mBatt = 100;
-    private volatile String mSub = "MuseGadget-2676BA";
+    private volatile String mSub = "MuseGadget-XXXXXX";
     private volatile boolean mRunning = false;
     private volatile float mVoiceLevel = 0f;
     private volatile int mVolumePct = 100;

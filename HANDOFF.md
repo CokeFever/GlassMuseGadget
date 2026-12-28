@@ -34,14 +34,14 @@ All requested **official `muse-gadget-sdk/xplat/` upgrades** and **Muse Charm fe
   - `mgls_init OK`
   - `libsbc 16kHz bitpool=14/36B + lc3fx 16kHz 10ms/40B enc=1 dec=1`
   - `tinyh264=1, libvpx_vp8=1, UDP :49997`
-  - `BTstack WORKING! ADV name: MuseGadget-2676BA (set_up=1)`
+  - `BTstack WORKING! ADV name: MuseGadget-XXXXXX (set_up=1)`
   - Log file on device: `/data/local/tmp/glass_muse.log`
 
 ## 3. On-Device Hardware & Verified Details
 
-- Device: `Glass 1` (`glass-1`, `omap4430`, serial `015DB76E0501F016`), Build `XRH35` (Android `4.4.4`, API `19`), Linux `3.4.94`
+- Device: `Glass 1` (`glass-1`, `omap4430`), Build `XRH35` (Android `4.4.4`, API `19`), Linux `3.4.94`
 - Root: Already `uid=0(root)` out of the box (`ro.secure=0`, `ro.debuggable=1`)
-- BT/BLE chip: Broadcom `BCM4330` on `/dev/ttyO1`, advertised as **`MuseGadget-2676BA`**
+- BT/BLE chip: Broadcom `BCM4330` on `/dev/ttyO1`, advertised as **`MuseGadget-XXXXXX`**
 - Audio capture: `/dev/snd/pcmC0D2c` (`16000 Hz`, 1 ch, verified real human speech)
 - Audio playback: Android `48000 Hz` `AudioTrack` via UDP `127.0.0.1:49998`
 - Camera button: `/dev/input/event5` (`EV_KEY code=212`, grabbed exclusively via `EVIOCGRAB`)

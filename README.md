@@ -32,7 +32,7 @@ Why root is required:
 | Google Glass Explorer Edition (XRH35, OMAP4430 + BCM4330 + TWL6040)   |
 |                                                                       |
 |  /dev/ttyO1 (BT 4.0 H4 UART) <---> glass_muse (root native daemon)    |
-|    - BTstack GATT Server + SM ("MuseGadget-2676BA")                   |
+|    - BTstack GATT Server + SM ("MuseGadget-XXXXXX")                   |
 |    - xplat/mg_link_setup      (P-256 ECDH, HKDF, AES-256-GCM, Proof) |
 |    - xplat/mg_device_session  (0x89 sealed credentials refresh/clear) |
 |    - xplat/libsbc             (default 16 kHz mono SBC enc/dec)       |
@@ -81,7 +81,7 @@ Why root is required:
 
 | Muse Charm Feature | Glass Implementation | Status |
 | --- | --- | --- |
-| Standalone BLE pairing w/ Official Muse App | `MuseGadget-2676BA` (`XRH35`), `mg_link_setup` + `mg_token_proof` | Hardware Verified |
+| Standalone BLE pairing w/ Official Muse App | `MuseGadget-XXXXXX` (`XRH35`), `mg_link_setup` + `mg_token_proof` | Hardware Verified |
 | Clear AI voice playback | `xplat/libsbc` + `48 kHz` Android `AudioTrack` (bone conduction) | Hardware Verified |
 | Push-to-Talk voice input | Hold Camera button (`EVIOCGRAB` on `/dev/input/event5`) | Verified TX (`ok=72 err=0`), ready to retest w/ `libsbc` |
 | Double-press Camera button (Visual AI Snap) | `< 400 ms` double-press -> viewfinder ring + gesture `{11, 2}` | Implemented & Built |
@@ -121,7 +121,7 @@ make -C glass_muse -j4
 ### 2. Android Companion HUD (`MuseAvatar.apk`)
 ```bash
 cd MuseAvatar
-SDK=/Users/jack/Library/Android/sdk
+SDK="$HOME/Library/Android/sdk"
 BT="$SDK/build-tools/35.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 rm -rf build && mkdir -p build/classes build/dex build/gen
@@ -145,7 +145,7 @@ Each user **must** generate their own personal SDK token (`mgst_...`):
 
 ### 2. Push Binaries & Install HUD
 ```bash
-ADB=/Users/jack/Library/Android/sdk/platform-tools/adb
+ADB="$HOME/Library/Android/sdk/platform-tools/adb"
 "$ADB" push glass_muse/glass_muse /data/local/tmp/glass_muse
 "$ADB" push glass_muse/start_muse_charm.sh /data/local/tmp/start_muse_charm.sh
 "$ADB" push glass_muse/install_autostart.sh /data/local/tmp/install_autostart.sh
