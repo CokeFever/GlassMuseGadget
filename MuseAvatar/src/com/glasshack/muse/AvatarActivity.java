@@ -604,10 +604,9 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             int cx = (int)(w / 2f + mPhysicsX);
             int cy = (int)(h * 0.48f + mPhysicsY + tapBounce);
 
+            /* AvatarView is Layer 3 (transparent overlay) — never paint opaque black over WaveView/TextureView! */
             if (mVideoPlaying) {
-                c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR);
-            } else {
-                c.drawColor(Color.BLACK);
+                /* keep transparent */
             }
 
             double phase = (now % 2400L) / 2400.0 * Math.PI * 2.0;

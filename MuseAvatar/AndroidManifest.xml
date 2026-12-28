@@ -12,6 +12,7 @@
 
     <application
         android:label="Muse Charm"
+        android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <activity
             android:name=".AvatarActivity"
