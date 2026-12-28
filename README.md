@@ -117,20 +117,59 @@ cd build/dex && zip -q ../unsigned.apk classes.dex && cd ../..
 
 ---
 
-## Deploy & Run on Glass
+## Deploy, First-Time Pairing & Run on Glass
 
+### 1. Apply for Your Own SDK Token
+Each user **must** generate their own personal SDK token (`mgst_...`):
+1. Sign in at **https://gadgets.muse.ai/settings/sdk-tokens** and create an SDK token.
+2. Keep it private — it is tied to your account. **Never commit it to Git or share it.** (Every user should generate their own.)
+
+### 2. Push Binaries & Install HUD
 ```bash
 ADB=/Users/jack/Library/Android/sdk/platform-tools/adb
 "$ADB" push glass_muse/glass_muse /data/local/tmp/glass_muse
-"$ADB" shell chmod 755 /data/local/tmp/glass_muse
 "$ADB" push glass_muse/start_muse_charm.sh /data/local/tmp/start_muse_charm.sh
+"$ADB" push glass_muse/install_autostart.sh /data/local/tmp/install_autostart.sh
+"$ADB" shell chmod 755 /data/local/tmp/glass_muse /data/local/tmp/start_muse_charm.sh /data/local/tmp/install_autostart.sh
 "$ADB" install -r MuseAvatar/MuseAvatar.apk
-
-# Launch (300s default timeout; Android BT is automatically restored on exit)
-"$ADB" shell sh /data/local/tmp/start_muse_charm.sh 600
 ```
 
-> **Note on pairing credentials**: `/data/local/tmp/glass_muse_creds.bin` stores your paired session tokens and `proof_k` directly on device. It is intentionally excluded from Git — never commit or share raw `mgst_...` SDK tokens.
+### 3. First-Time Pairing (Run Once with `--sdk-token`)
+When `/data/local/tmp/glass_muse_creds.bin` does not exist yet (`set_up=0`):
+```bash
+# Disable Android Bluetooth and launch HUD
+"$ADB" shell "service call bluetooth_manager 8"
+"$ADB" shell "am start -n com.glasshack.muse/.AvatarActivity"
+
+# Run glass_muse with YOUR personal SDK token
+"$ADB" shell "/data/local/tmp/glass_muse --no-hud --sdk-token YOUR_MGST_TOKEN_HERE"
+```
+1. Open the **official Meta Muse App** on your phone and add gadget **`MuseGadget-XXXXXX`** (last 3 bytes of your Glass BT MAC).
+2. When Glass shows **`PRESS CAMERA KEY`** (`MGLS_EV_CONFIRM_ARMED`), press the **Glass Camera button** once to confirm physical ownership.
+3. Once paired, credentials and `proof_k` are saved to `/data/local/tmp/glass_muse_creds.bin`. You will **not** need `--sdk-token` again on future boots. Press `Ctrl+C` to stop the initial pairing run.
+
+### 4. Enable Auto-Start on Boot (Standalone Mode)
+After first-time pairing succeeds, install the reversible `init.rc` boot hook (`/system/etc/install-recovery.sh`) so Glass launches `MuseAvatar` and `glass_muse` automatically on every boot without a computer:
+```bash
+"$ADB" shell "sh /data/local/tmp/install_autostart.sh"
+
+# Start immediately detached (no USB/terminal required)
+"$ADB" shell "(/data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 </dev/null &)"
+```
+
+Useful maintenance commands:
+```bash
+# Check live logs
+"$ADB" shell "cat /data/local/tmp/glass_muse.log"
+
+# Re-pair from scratch (clears saved credentials)
+"$ADB" shell "rm -f /data/local/tmp/glass_muse_creds.bin"
+
+# Remove boot auto-start hook cleanly
+"$ADB" shell "sh /data/local/tmp/install_autostart.sh --remove"
+```
+
+> **Security note**: `/data/local/tmp/glass_muse_creds.bin` stores your paired session tokens and `proof_k` directly on device. It is excluded from Git — never commit or share raw `mgst_...` SDK tokens.
 
 ---
 
