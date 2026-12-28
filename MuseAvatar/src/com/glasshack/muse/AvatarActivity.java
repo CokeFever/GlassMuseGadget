@@ -332,7 +332,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                             int o = 0;
                             for (int i = 0; i < inSamples; i++) {
                                 int raw = (short) ((pktBuf[i * 2] & 0xff) | (pktBuf[i * 2 + 1] << 8));
-                                int boosted = raw + (raw >> 1);
+                                int boosted = raw * 3; /* Loud, clean 3.0x boost for Glass bone conduction */
                                 if (boosted > 32767) boosted = 32767;
                                 else if (boosted < -32768) boosted = -32768;
                                 short cur = (short) boosted;

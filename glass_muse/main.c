@@ -810,8 +810,8 @@ static int mgds_cb_clear(void *ctx) {
 
 static const mgds_port_t g_mgds_port = {
     .ctx = NULL,
-    .max_message = 2048,
-    .window = 512,
+    .max_message = 4096, /* MG_SESSION_MIN_MESSAGE */
+    .window = 1024,
     .send = mgds_cb_send,
     .mtu = mgds_cb_mtu,
     .encrypted = mgds_cb_encrypted,
