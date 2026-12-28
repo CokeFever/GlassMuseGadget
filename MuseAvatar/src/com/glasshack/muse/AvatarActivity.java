@@ -36,6 +36,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 
@@ -93,6 +94,28 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     private PowerManager.WakeLock mWakeLock;
     private AudioManager mAudioMgr;
     private float mTouchStartX = 0f;
+    private float mTouchStartY = 0f;
+    private int mMaxPointers = 1;
+    private volatile boolean mFlushAudio = false;
+
+    private void sendDaemonCmd(final String cmd) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                DatagramSocket s = null;
+                try {
+                    byte[] b = cmd.getBytes("UTF-8");
+                    s = new DatagramSocket();
+                    DatagramPacket p = new DatagramPacket(
+                        b, b.length, InetAddress.getByName("127.0.0.1"), 49996);
+                    s.send(p);
+                } catch (Exception ignored) {
+                } finally {
+                    if (s != null) s.close();
+                }
+            }
+        }).start();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -319,17 +342,42 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             mTouchStartX = event.getX();
+            mTouchStartY = event.getY();
+            mMaxPointers = event.getPointerCount();
+            return true;
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (event.getPointerCount() > mMaxPointers) {
+                mMaxPointers = event.getPointerCount();
+            }
             return true;
         } else if (action == MotionEvent.ACTION_UP) {
             float dx = event.getX() - mTouchStartX;
-            if (dx > 80f) {
+            float dy = event.getY() - mTouchStartY;
+            long heldMs = event.getEventTime() - event.getDownTime();
+            int pointers = mMaxPointers;
+            mMaxPointers = 1;
+            if (dy > 90f && Math.abs(dy) > Math.abs(dx)) {
+                /* Swipe down: exit / close HUD back to home */
+                finish();
+                return true;
+            } else if (dx > 80f) {
                 adjustVolume(+1);
                 return true;
             } else if (dx < -80f) {
                 adjustVolume(-1);
                 return true;
+            } else if (heldMs >= 650) {
+                /* Long press: reserved */
+                return true;
+            } else if (pointers >= 2) {
+                /* Two-finger tap: interrupt Muse speaking (stop playback) */
+                mFlushAudio = true;
+                sendDaemonCmd("STOP_PLAY");
+                return true;
             } else {
+                /* Single-finger tap: One-Press Talk / early stop (VAD auto-ends) */
                 triggerTapReaction();
+                sendDaemonCmd("TAP");
                 return true;
             }
         }
@@ -432,6 +480,18 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     short prevSample = 0;
 
                     while (mRunning) {
+                        if (mFlushAudio) {
+                            mFlushAudio = false;
+                            prebuf.reset();
+                            if (playing) {
+                                track.pause();
+                                track.flush();
+                                playing = false;
+                            }
+                            prevSample = 0;
+                            mVoiceLevel = 0f;
+                            silentTicks = 0;
+                        }
                         try {
                             pkt.setLength(pktBuf.length);
                             sock.receive(pkt);

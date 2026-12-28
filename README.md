@@ -90,18 +90,37 @@ Why root is required:
 
 ---
 
+## Controls & Gestures
+
+All voice & playback interaction lives on the **right temple touchpad** (communicating over local loopback `UDP 127.0.0.1:49996`), leaving the **Camera button free for native Glass photography & video**:
+
+| Input | Action |
+| --- | --- |
+| **Single-finger Tap** (touchpad) | **One-Press Talk** (starts listening, auto-sends after `1.3 s` silence); tap again while listening to stop & send early. Also confirms pairing when `set_up == 0`. |
+| **Swipe Forward / Backward** (touchpad) | Adjust volume `+` / `-` with on-screen HUD bar |
+| **Two-finger Tap** (touchpad) | Interrupt Muse speaking (immediately stops & flushes playback) |
+| **Long-press** (touchpad) | Reserved |
+| **Swipe Down** (touchpad) | Exit / close HUD back to Glass home screen |
+| **Camera Button** (top right) | **Native Glass Camera** (short press = take photo, long press = record video). Only temporarily grabbed during first-time pairing (`set_up == 0`), and automatically released once paired. |
+| **Power Button** (inner temple) | Kept for native Glass sleep/wake and reboot |
+
+> Note on security: `glass_muse` enforces **`mgtp_matched(&g_proof)`** before executing any BLE mic, playback, video, settings, or data command (only `status`, `token_proof`, and `0x89 session` handshake are allowed pre-auth).
+
+---
+
 ## Muse Charm Feature Parity (+ Glass Superpowers)
 
 | Muse Charm Feature | Glass Implementation | Status |
 | --- | --- | --- |
 | Standalone BLE pairing w/ Official Muse App | `MuseGadget-XXXXXX` (`XRH35`), `mg_link_setup` + `mg_token_proof` | Hardware Verified |
 | Clear real-time AI voice playback | `xplat/lc3fx` (`32 kbps`) + `48 kHz` zero-GC `AudioTrack` (`41.6 kbps` link!) | Hardware Verified |
-| One-Press Talk + automatic silence VAD | Single Camera tap -> auto-stop after `1.3 s` silence (`5 s` no-speech / `12 s` max) | Hardware Verified |
+| One-Press Talk + automatic silence VAD | Single touchpad tap -> auto-stop after `1.3 s` silence (`5 s` no-speech / `12 s` max) | Hardware Verified |
+| Two-finger interrupt (barge-in) | Two-finger touchpad tap -> stops playback & sends `stream_end` | Built |
+| Native Camera photo/video preserved | Camera button released when `set_up == 1` (grabbed only for pairing) | Built |
 | Automatic cloud avatar sync over BLE | `MGDS_DATA=1` `GET /api/gadget/identity` -> `muse_idle.mp4` & `muse_working.mp4` | Hardware Verified |
 | Animated avatar HUD | `TextureView` 30 FPS looping MP4 + side-edge translucent waves | Hardware Verified |
 | Volume control | Right temple touchpad swipe forward/back + HUD bar | Hardware Verified |
-| Double-press Camera button (Visual AI Snap) | `< 400 ms` double-press -> viewfinder ring + gesture `{11, 2}` | Built |
-| Tap reaction ("AI Tamagotchi") | Touchpad tap -> `850 ms` happy bounce & `ACTION_TAP` | Built |
+| Tap reaction ("AI Tamagotchi") | Single touchpad tap -> `850 ms` happy bounce & `ACTION_TAP` | Built |
 | Move/tilt physics reaction | `Sensor.TYPE_ACCELEROMETER` smooth spring parallax & tilt | Built |
 | Always-on wake word (VOX) | Intentionally skipped to protect Glass's `~570 mAh` battery | Skipped by Design |
 | Fingerprint sensor | N/A (hardware not present on Glass) | Not Applicable |

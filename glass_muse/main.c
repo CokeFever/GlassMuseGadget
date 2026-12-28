@@ -83,7 +83,11 @@ static enum glass_hud_state g_current_hud_state = HUD_STATE_ADVERTISING;
 static char g_current_sub[64] = "MuseGadget-XXXXXX";
 static int g_udp_fd = -1;
 static struct sockaddr_in g_udp_addr;
+static int g_cmd_udp_fd = -1;
 static uint32_t g_last_udp_ms = 0;
+
+static void release_glass_button(void);
+static void grab_glass_button_for_pairing(void);
 
 static uint32_t now_ms(void);
 static uint8_t read_glass_battery(void);
@@ -600,6 +604,7 @@ static int cb_commit(void *ctx, const mgls_credentials_t *cred) {
     printf("[+] mgls_commit: SUCCESS! Saved to %s (proof_k=%d)\n",
            GLASS_CREDS_PATH, g_has_proof_k ? 1 : 0);
     g_is_set_up = true;
+    release_glass_button();
     return MGLS_OK;
 }
 
@@ -607,6 +612,7 @@ static int cb_erase(void *ctx) {
     (void)ctx;
     unlink(GLASS_CREDS_PATH);
     g_is_set_up = false;
+    grab_glass_button_for_pairing();
     return MGLS_OK;
 }
 
@@ -698,6 +704,7 @@ static int mgtp_cb_clear(void *ctx) {
     printf("[*] MG token_proof clear: erasing creds\n");
     unlink(GLASS_CREDS_PATH);
     g_is_set_up = false;
+    grab_glass_button_for_pairing();
     g_has_proof_k = false;
     memset(g_proof_k, 0, sizeof(g_proof_k));
     update_advertising();
@@ -1100,7 +1107,96 @@ static void stop_mic_streaming(void) {
     }
 }
 
-/* ---- Button polling (Camera button on /dev/input/event5) ---------------- */
+/* ---- Button & Touchpad UDP control -------------------------------------- */
+
+static void grab_glass_button_for_pairing(void) {
+    if (g_btn_fd >= 0) return;
+    g_btn_fd = open(GLASS_BTN_PATH, O_RDONLY | O_NONBLOCK);
+    if (g_btn_fd >= 0) {
+        if (ioctl(g_btn_fd, EVIOCGRAB, 1) == 0) {
+            printf("[+] Camera button temporarily grabbed for first-time pairing (%s)\n", GLASS_BTN_PATH);
+        } else {
+            printf("[*] Camera button opened for pairing: %s (EVIOCGRAB failed: %s)\n", GLASS_BTN_PATH, strerror(errno));
+        }
+    } else {
+        printf("[!] Warning: could not open %s (%s)\n", GLASS_BTN_PATH, strerror(errno));
+    }
+}
+
+static void release_glass_button(void) {
+    if (g_btn_fd >= 0) {
+        ioctl(g_btn_fd, EVIOCGRAB, 0);
+        close(g_btn_fd);
+        g_btn_fd = -1;
+        printf("[+] Camera button released to native Glass Camera (photo/video)\n");
+    }
+}
+
+static void handle_single_tap(const char *src) {
+    if (mgls_prompt_seq(&g_setup) != 0) {
+        enum mgls_press pr = mgls_press_key(&g_setup, MGLS_KEY_OTHER, g_up_sample);
+        if (pr != MGLS_PRESS_NONE) {
+            printf("[+] %s confirmed pairing (result=%d)!\n", src, (int)pr);
+        }
+    } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        if (glass_audio_is_capturing()) {
+            printf("[*] %s -> manual stop listening\n", src);
+            stop_mic_streaming();
+        } else {
+            printf("[+] %s -> START listening (auto-stop on 1.3s silence)\n", src);
+            set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
+            const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
+            ctrl_q_push(pkt, sizeof(pkt), "button_down");
+            ctrl_q_flush();
+            if (g_ptt_enabled) start_mic_streaming();
+        }
+    }
+}
+
+static void handle_stop_playback(const char *src) {
+    if (glass_audio_is_playing()) {
+        printf("[*] %s -> interrupting playback\n", src);
+        glass_audio_stop_playback();
+        const uint8_t end_pkt[] = { 29, 3, 0 };
+        ctrl_q_push(end_pkt, sizeof(end_pkt), "stream_end");
+        ctrl_q_flush();
+        if (!glass_audio_is_capturing()) ble_request_idle_link();
+        set_hud_state(HUD_STATE_CONNECTED_IDLE, "READY");
+    }
+}
+
+static void init_cmd_udp_socket(void) {
+    g_cmd_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_cmd_udp_fd < 0) return;
+    int flags = fcntl(g_cmd_udp_fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(g_cmd_udp_fd, F_SETFL, flags | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(49996);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(g_cmd_udp_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("[-] cmd UDP :49996 bind failed");
+        close(g_cmd_udp_fd);
+        g_cmd_udp_fd = -1;
+    } else {
+        printf("[+] Touchpad UDP control listening on 127.0.0.1:49996\n");
+    }
+}
+
+static void poll_touchpad_cmd(void) {
+    if (g_cmd_udp_fd < 0) return;
+    char buf[64];
+    ssize_t n;
+    while ((n = recv(g_cmd_udp_fd, buf, sizeof(buf) - 1, 0)) > 0) {
+        buf[n] = '\0';
+        if (strncmp(buf, "TAP", 3) == 0) {
+            handle_single_tap("Touchpad tap");
+        } else if (strncmp(buf, "STOP_PLAY", 9) == 0) {
+            handle_stop_playback("Two-finger tap");
+        }
+    }
+}
 
 static void poll_glass_button(void) {
     if (g_btn_fd < 0) return;
@@ -1116,29 +1212,9 @@ static void poll_glass_button(void) {
                 }
                 g_last_btn_down_ms = press_ms;
                 g_btn_pressed = 1;
-                if (mgls_prompt_seq(&g_setup) != 0) {
-                    enum mgls_press pr = mgls_press_key(&g_setup, MGLS_KEY_OTHER, g_up_sample);
-                    if (pr != MGLS_PRESS_NONE) {
-                        printf("[+] Button confirmed pairing (result=%d)!\n", (int)pr);
-                    }
-                } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-                    if (glass_audio_is_capturing()) {
-                        /* Second tap manually stops listening early */
-                        printf("[*] Camera tap -> manual stop listening\n");
-                        stop_mic_streaming();
-                    } else {
-                        /* One-Press Talk + Auto-End VAD! */
-                        printf("[+] Camera tap -> START listening (auto-stop on 1.3s silence)\n");
-                        set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
-                        const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
-                        ctrl_q_push(pkt, sizeof(pkt), "button_down");
-                        ctrl_q_flush();
-                        if (g_ptt_enabled) start_mic_streaming();
-                    }
-                }
+                handle_single_tap("Camera button");
             } else if (ev.value == 0) {
                 g_btn_pressed = 0;
-                /* One-Press Talk mode: release does NOT stop recording (VAD handles auto-stop!) */
             }
         }
     }
@@ -1537,6 +1613,7 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     g_prompt_shown = shown;
 
     poll_glass_button();
+    poll_touchpad_cmd();
 
     if (g_send_mg_status && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
         if (g_mg_status_step == 0) {
@@ -1671,15 +1748,11 @@ int main(int argc, char **argv) {
         rfkill_cycle();
     }
 
-    g_btn_fd = open(GLASS_BTN_PATH, O_RDONLY | O_NONBLOCK);
-    if (g_btn_fd >= 0) {
-        if (ioctl(g_btn_fd, EVIOCGRAB, 1) == 0) {
-            printf("[+] Camera button grabbed exclusively (%s) — native Glass camera won't hijack PTT!\n", GLASS_BTN_PATH);
-        } else {
-            printf("[*] Camera button input opened: %s (EVIOCGRAB failed: %s)\n", GLASS_BTN_PATH, strerror(errno));
-        }
+    init_cmd_udp_socket();
+    if (!g_is_set_up) {
+        grab_glass_button_for_pairing();
     } else {
-        printf("[!] Warning: could not open %s (%s)\n", GLASS_BTN_PATH, strerror(errno));
+        printf("[+] Already paired -> Camera button left free for native photo/video!\n");
     }
 
     int init_rc = mgls_init(&g_setup, &g_mgls_cfg);
