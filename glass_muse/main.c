@@ -1182,23 +1182,31 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 g_mg_status_step = 0;
             } else if (buffer_size >= 2 && buffer[0] == 29) { /* mg_command_stream_audio */
                 uint8_t sub = buffer[1];
-                printf("[+] MG stream_audio sub=%u\n", sub);
-                if (sub == 0) { /* request_capabilities -> spec-compliant report_capabilities (SBC + LC3) */
+                printf("[+] MG stream_audio sub=%u (%u B)\n", sub, buffer_size);
+                if (sub == 0) { /* request_capabilities -> LC3-first (bandwidth-saving & smooth over BLE!) */
                     const uint8_t caps[] = {
                         29, 1, 5,                       /* cmd=29, report_capabilities(1), count=5 */
-                        1, 2, 1, 2,                     /* codecs: count=2, SBC(1), LC3(2) */
+                        1, 1, 2,                        /* codecs: count=1, LC3(2) ONLY -> force smooth low-bitrate LC3! */
                         2, 0x00, 0x80, 0x00, 0x00,      /* buffer_size: 32768 (u32 LE) */
                         3, 1, 0x80, 0x3e, 0x00, 0x00,   /* sample_rates: count=1, 16000 Hz (u32 LE) */
-                        4, 0x80, 0x00,                  /* max_bitrate: 128 kbps (u16 LE) */
+                        4, 0x20, 0x00,                  /* max_bitrate: 32 kbps (u16 LE, 40 B/10 ms) */
                         5, 1                            /* max_channels: 1 (mono) */
                     };
                     int err = att_server_notify(g_con_handle,
                         ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                         caps, sizeof(caps));
-                    printf("[+] Sent spec-compliant stream_audio caps SBC+LC3 (%zu bytes), err=%d\n", sizeof(caps), err);
+                    printf("[+] Sent LC3-preferred stream_audio caps 16k/32kbps (%zu bytes), err=%d\n", sizeof(caps), err);
                 } else if (sub == 2) { /* start_streaming */
-                    uint8_t codec = (buffer_size >= 3 && buffer[2] == 2) ? GLASS_AUDIO_CODEC_LC3 : GLASS_AUDIO_CODEC_SBC;
-                    uint16_t fbytes = (buffer_size >= 8) ? (uint16_t)(buffer[6] | (buffer[7] << 8)) : 40;
+                    printf("[*] stream_audio start raw:");
+                    for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
+                    printf("\n");
+                    uint8_t codec = GLASS_AUDIO_CODEC_LC3;
+                    uint16_t fbytes = 40;
+                    if (buffer_size >= 3 && buffer[2] == 1) codec = GLASS_AUDIO_CODEC_SBC;
+                    if (buffer_size >= 8) {
+                        uint16_t fb = (uint16_t)(buffer[6] | (buffer[7] << 8));
+                        if (fb >= 20 && fb <= 400) fbytes = fb;
+                    }
                     glass_audio_start_playback_codec(codec, 16000, fbytes);
                     set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
                     /* Immediately notify buffer_update so Muse starts pushing SBC frames */
@@ -1232,6 +1240,13 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                         upd, sizeof(upd));
                 } else if (sub == 6) { /* flush */
                     glass_audio_flush_playback();
+                }
+            } else if (buffer_size >= 2 && buffer[0] == 0x08) { /* mg_command_change_data_type (playback format) */
+                uint8_t dtype = buffer[1];
+                uint16_t fbytes = (buffer_size >= 7) ? (uint16_t)(buffer[5] | (buffer[6] << 8)) : 0;
+                printf("[+] MG playback change_data_type=%u fbytes=%u (%u B)\n", dtype, fbytes, buffer_size);
+                if (dtype == 2 && fbytes >= 20 && fbytes <= 400) {
+                    glass_audio_start_playback_codec(GLASS_AUDIO_CODEC_LC3, 16000, fbytes);
                 }
             } else if (buffer_size >= 1 && buffer[0] == 34) {
                 if (buffer_size >= 2 && buffer[1] == 0) {
@@ -1433,7 +1448,15 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     }
     if (g_av_need_ident && !g_av_tx_inflight && mgds_ready(&g_session)) {
         g_av_need_ident = false;
-        avatar_send_request(AVATAR_STREAM_ID, "/api/gadget/identity");
+        struct stat st1, st2;
+        if (stat(AVATAR_IDLE_MP4_PATH, &st1) == 0 && st1.st_size > 10000 &&
+            stat(AVATAR_WORK_MP4_PATH, &st2) == 0 && st2.st_size > 10000) {
+            printf("[*] Avatar Sync: cached idle.mp4 (%ld B) & working.mp4 (%ld B) already present, skipping BLE download!\n",
+                   (long)st1.st_size, (long)st2.st_size);
+            g_av_synced_once = true;
+        } else {
+            avatar_send_request(AVATAR_STREAM_ID, "/api/gadget/identity");
+        }
     }
 
     uint32_t shown = mgls_prompt_seq(&g_setup);

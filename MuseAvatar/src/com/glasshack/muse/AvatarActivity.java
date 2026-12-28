@@ -628,6 +628,74 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 mPaint.setShader(null);
             }
 
+            /* Background dual-layer translucent flowing wave aura (big & soft ~30% opacity) */
+            float baseH = (st == STATE_RESPONDING) ? (28f + vl * 38f) :
+                          (st == STATE_LISTENING) ? (26f + pulse * 18f) :
+                          (st == STATE_THINKING) ? (24f + pulse * 12f) : 18f;
+            float waveAmp = (st == STATE_RESPONDING) ? (22f + vl * 34f) :
+                            (st == STATE_LISTENING) ? (18f + pulse * 14f) :
+                            (st == STATE_THINKING) ? 16f :
+                            (st == STATE_ERROR || st == STATE_ADVERTISING) ? 14f : 12f;
+            float waveFreq = (st == STATE_THINKING) ? 2.6f : (st == STATE_RESPONDING ? 3.4f : 1.9f);
+            float waveSpeed = (st == STATE_RESPONDING) ? 6.5f : (st == STATE_LISTENING ? 4.2f : (st == STATE_THINKING ? 3.8f : 1.8f));
+            float tSec = (now % 100000L) / 1000f;
+
+            /* Back wave layer (~22% opacity) */
+            Path waveBack = new Path();
+            waveBack.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH - 28f
+                    - (float)Math.sin(u * Math.PI * waveFreq + tSec * waveSpeed * 0.65f) * waveAmp * 1.25f
+                    - (float)Math.sin(u * Math.PI * (waveFreq * 1.6f) - tSec * waveSpeed * 0.45f) * (waveAmp * 0.5f);
+                waveBack.lineTo(x, wy);
+            }
+            waveBack.lineTo(w, h);
+            waveBack.close();
+            mPaint.setShader(new android.graphics.LinearGradient(
+                0, h - baseH - waveAmp * 2.4f - 30f, 0, h,
+                new int[] { Color.argb(0, r, g, b), Color.argb(42, r, g, b), Color.argb(72, r, g, b) },
+                new float[] { 0f, 0.55f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawPath(waveBack, mPaint);
+            mPaint.setShader(null);
+
+            /* Foreground wave ribbon (~30% opacity) */
+            Path waveFront = new Path();
+            waveFront.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.4f);
+                waveFront.lineTo(x, wy);
+            }
+            waveFront.lineTo(w, h);
+            waveFront.close();
+            mPaint.setShader(new android.graphics.LinearGradient(
+                0, h - baseH - waveAmp * 1.6f, 0, h,
+                new int[] { Color.argb(18, r, g, b), Color.argb(65, r, g, b), Color.argb(90, r, g, b) },
+                new float[] { 0f, 0.6f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawPath(waveFront, mPaint);
+            mPaint.setShader(null);
+
+            /* Subtle airy crest line (~35% opacity) */
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setStrokeWidth(2f);
+            mPaint.setColor(Color.argb(90, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90)));
+            Path crest = new Path();
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.4f);
+                if (x == 0) crest.moveTo(x, wy);
+                else crest.lineTo(x, wy);
+            }
+            c.drawPath(crest, mPaint);
+            mPaint.setStyle(Paint.Style.FILL);
+
             c.save();
             c.rotate(mPhysicsAngle, cx, cy);
 
@@ -755,69 +823,6 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 }
             }
             c.restore();
-
-            /* Living flowing wave aura along the bottom edge */
-            float baseH = (st == STATE_RESPONDING) ? (10f + vl * 18f) :
-                          (st == STATE_LISTENING) ? (10f + pulse * 8f) :
-                          (st == STATE_THINKING) ? (8f + pulse * 5f) : 6f;
-            float waveAmp = (st == STATE_RESPONDING) ? (8f + vl * 18f) :
-                            (st == STATE_LISTENING) ? (7f + pulse * 6f) :
-                            (st == STATE_THINKING) ? 6f :
-                            (st == STATE_ERROR || st == STATE_ADVERTISING) ? 5f : 3.5f;
-            float waveFreq = (st == STATE_THINKING) ? 3.2f : (st == STATE_RESPONDING ? 4.0f : 2.2f);
-            float waveSpeed = (st == STATE_RESPONDING) ? 7.5f : (st == STATE_LISTENING ? 5.0f : (st == STATE_THINKING ? 4.5f : 2.2f));
-            float tSec = (now % 100000L) / 1000f;
-
-            /* Back soft translucent wave layer */
-            Path waveBack = new Path();
-            waveBack.moveTo(0, h);
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH - 12f
-                    - (float)Math.sin(u * Math.PI * waveFreq + tSec * waveSpeed * 0.7f) * waveAmp * 1.15f
-                    - (float)Math.sin(u * Math.PI * (waveFreq * 1.7f) - tSec * waveSpeed * 0.5f) * (waveAmp * 0.45f);
-                waveBack.lineTo(x, wy);
-            }
-            waveBack.lineTo(w, h);
-            waveBack.close();
-            mPaint.setShader(new android.graphics.LinearGradient(
-                0, h - baseH - waveAmp * 2.2f - 14f, 0, h,
-                new int[] { Color.argb(0, r, g, b), Color.argb(120, r, g, b), Color.argb(200, r, g, b) },
-                new float[] { 0f, 0.55f, 1f },
-                Shader.TileMode.CLAMP));
-            c.drawPath(waveBack, mPaint);
-            mPaint.setShader(null);
-
-            /* Foreground bright crisp wave ribbon */
-            Path waveFront = new Path();
-            waveFront.moveTo(0, h);
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH
-                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
-                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.1f) + tSec * waveSpeed * 1.2f) * (waveAmp * 0.35f);
-                waveFront.lineTo(x, wy);
-            }
-            waveFront.lineTo(w, h);
-            waveFront.close();
-            mPaint.setColor(Color.argb(235, r, g, b));
-            c.drawPath(waveFront, mPaint);
-
-            /* Subtle glowing crest line on top of foreground wave */
-            mPaint.setStyle(Paint.Style.STROKE);
-            mPaint.setStrokeWidth(2.5f);
-            mPaint.setColor(Color.argb(230, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90)));
-            Path crest = new Path();
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH
-                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
-                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.1f) + tSec * waveSpeed * 1.2f) * (waveAmp * 0.35f);
-                if (x == 0) crest.moveTo(x, wy);
-                else crest.lineTo(x, wy);
-            }
-            c.drawPath(crest, mPaint);
-            mPaint.setStyle(Paint.Style.FILL);
 
             /* Small clean minimalist status label in top-left corner */
             String shortState = (st == STATE_ADVERTISING) ? "PAIRING" :
