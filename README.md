@@ -6,6 +6,25 @@ Turn an unmodified **Google Glass Explorer Edition (`glass-1`, XE24 / `XRH35`, A
 
 ---
 
+## Supported Hardware & Firmware Requirements
+
+| Item | Tested / Required Spec | Notes |
+| --- | --- | --- |
+| **Device** | **Google Glass Explorer Edition (`glass-1`)** | Not tested on Glass Enterprise Edition 2 (different SoC / BT stack) |
+| **Firmware** | **XE24 / `XRH35`** (Android `4.4.4`, API `19`) | Final official Glass Explorer Edition firmware |
+| **Kernel** | Linux `3.4.94` (`armv7l`, OMAP4430 + BCM4330 + TWL6040) | Do **not** use `rename()` in NDK 28 builds (`SYS_renameat2` is missing on 3.4); `glass_muse` uses `open/write/fsync/close` |
+| **Root Access** | **Required (`uid=0`, `ro.secure=0`, `ro.debuggable=1`)** | `XRH35` ships rooted over `adb` out of the box — no bootloader unlock or custom kernel flash needed |
+
+Why root is required:
+- Direct exclusive access to **`/dev/ttyO1`** (Broadcom `BCM4330` BT 4.0 H4 UART) to bypass Android 4.4's lack of BLE Peripheral/GATT server support
+- Kernel-level **`EVIOCGRAB`** on **`/dev/input/event5`** so the native camera app does not hijack Push-to-Talk long-press
+- Direct ALSA mic capture on **`/dev/snd/pcmC0D2c`**
+- Optional boot auto-start hook at **`/system/etc/install-recovery.sh`** (remounts `/system` rw once)
+
+> If your Glass is running an older unrooted firmware (pre-XE24), update to **`XRH35` (XE24)** or ensure `adb shell id` reports `uid=0(root)` before following the setup steps below.
+
+---
+
 ## Architecture
 
 ```
