@@ -167,6 +167,8 @@ static void load_glass_bdaddr(void) {
         for (int i = 0; i < 6; i++) g_bdaddr[i] = (uint8_t)b[i];
     }
     fclose(fp);
+    snprintf(g_current_sub, sizeof(g_current_sub), "MuseGadget-%02X%02X%02X",
+             g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
 }
 
 static void rfkill_cycle(void) {
@@ -757,10 +759,11 @@ static void send_stop_and_button_up(void) {
     printf("[*] BLE Data packed notify summary: ok=%u err=%u (remaining=%zu)\n",
            g_sbc_ok, g_sbc_err, g_sbc_pack_len);
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        const uint8_t stop_pkt[1] = { 2 }; /* mg_command_stop_mic */
         const uint8_t up_pkt[2] = { 11, 1 }; /* mg_command_gesture: button_up */
-        ctrl_q_push(stop_pkt, sizeof(stop_pkt), "stop_mic");
+        const uint8_t stop_pkt[1] = { 2 }; /* mg_command_stop_mic */
+        /* Official mgcommands.h order: button_up first, then stop_mic */
         ctrl_q_push(up_pkt, sizeof(up_pkt), "button_up");
+        ctrl_q_push(stop_pkt, sizeof(stop_pkt), "stop_mic");
         ctrl_q_flush();
     }
     set_hud_state(HUD_STATE_THINKING, "WAITING FOR MUSE");
@@ -779,13 +782,13 @@ static void flush_sbc_pack(void) {
         return;
     }
     /* Per mgcommands.h line 158: live audio notifications MUST contain whole codec frames only! */
-    const size_t frame_sz = 36; /* SBC 16kHz mono bitpool=14 */
+    const size_t frame_sz = 60; /* SBC 16kHz mono bitpool=26 (official Muse default) */
     if (g_sbc_pack_len < frame_sz) {
         if (!g_pending_stop_mic) return;
         g_sbc_pack_len = 0;
         return;
     }
-    size_t max_bytes = (g_sbc_pack_len > 396) ? 396 : g_sbc_pack_len;
+    size_t max_bytes = (g_sbc_pack_len > 360) ? 360 : g_sbc_pack_len;
     size_t chunk = (max_bytes / frame_sz) * frame_sz;
     if (chunk == 0) return;
     int err = att_server_notify(g_con_handle,
@@ -814,7 +817,8 @@ static void flush_sbc_pack(void) {
 static void on_mic_sbc_frame(const uint8_t *frame, size_t len) {
     if (len == 0) return;
     if (g_sbc_ok == 0 && g_sbc_pack_len == 0) {
-        printf("[*] First SBC frame: %zu bytes, sync=0x%02x\n", len, frame[0]);
+        printf("[*] First SBC frame: %zu bytes, hdr=%02x %02x %02x\n",
+               len, frame[0], len > 1 ? frame[1] : 0, len > 2 ? frame[2] : 0);
     }
     if (g_sbc_pack_len + len <= sizeof(g_sbc_pack)) {
         memcpy(g_sbc_pack + g_sbc_pack_len, frame, len);
@@ -833,10 +837,10 @@ static void start_mic_streaming(void) {
     g_pending_stop_mic = false;
     g_sbc_pack_last_ms = now_ms();
     /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
-     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
-    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
+     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=60(u16 LE), frame_us=8000(u16 LE) */
+    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 60, 0, 0x40, 0x1f };
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC)");
+        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 60B)");
         ctrl_q_flush();
     }
     glass_audio_start_capture(on_mic_sbc_frame);
