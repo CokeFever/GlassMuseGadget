@@ -987,13 +987,13 @@ static void flush_sbc_pack(void) {
         return;
     }
     /* Per mgcommands.h line 158: live audio notifications MUST contain whole codec frames only! */
-    const size_t frame_sz = 60; /* SBC 16kHz mono bitpool=26 (official Muse default) */
+    const size_t frame_sz = 36; /* SBC 16kHz mono bitpool=14 (13 frames = 468B = 104ms audio/packet!) */
     if (g_sbc_pack_len < frame_sz) {
         if (!g_pending_stop_mic) return;
         g_sbc_pack_len = 0;
         return;
     }
-    size_t max_bytes = (g_sbc_pack_len > 360) ? 360 : g_sbc_pack_len;
+    size_t max_bytes = (g_sbc_pack_len > 468) ? 468 : g_sbc_pack_len;
     size_t chunk = (max_bytes / frame_sz) * frame_sz;
     if (chunk == 0) return;
     int err = att_server_notify(g_con_handle,
@@ -1046,10 +1046,10 @@ static void start_mic_streaming(void) {
     g_pending_stop_mic = false;
     g_sbc_pack_last_ms = now_ms();
     /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
-     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=60(u16 LE), frame_us=8000(u16 LE) */
-    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 60, 0, 0x40, 0x1f };
+     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
+    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 60B)");
+        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 36B)");
         ctrl_q_flush();
     }
     glass_audio_start_capture(on_mic_sbc_frame);
@@ -1564,7 +1564,7 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
         glass_hud_render_tick(t);
     }
 
-    btstack_run_loop_set_timer(ts, 20);
+    btstack_run_loop_set_timer(ts, 10);
     btstack_run_loop_add_timer(ts);
 }
 

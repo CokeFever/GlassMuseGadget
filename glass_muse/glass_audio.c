@@ -24,7 +24,7 @@
 #include "sbc.h"
 
 #define GLASS_PCM_RATE       16000
-#define GLASS_SBC_BITPOOL    26 /* 60 B/frame, official Muse Gadget SDK default */
+#define GLASS_SBC_BITPOOL    14 /* 36 B/frame for capture (2.2x faster real-time BLE upload); playback auto-probes any bitpool! */
 #define GLASS_LC3_DT_US      10000
 #define GLASS_LC3_FRAME_BYTES 40 /* 32 kbps @ 16kHz 10ms */
 #define GLASS_LC3_SAMPLES    160
