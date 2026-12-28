@@ -1183,19 +1183,19 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             } else if (buffer_size >= 2 && buffer[0] == 29) { /* mg_command_stream_audio */
                 uint8_t sub = buffer[1];
                 printf("[+] MG stream_audio sub=%u (%u B)\n", sub, buffer_size);
-                if (sub == 0) { /* request_capabilities -> LC3-first (bandwidth-saving & smooth over BLE!) */
+                if (sub == 0) { /* request_capabilities -> LC3 + SBC (64 kbps, safe fallback!) */
                     const uint8_t caps[] = {
                         29, 1, 5,                       /* cmd=29, report_capabilities(1), count=5 */
-                        1, 1, 2,                        /* codecs: count=1, LC3(2) ONLY -> force smooth low-bitrate LC3! */
+                        1, 2, 2, 1,                     /* codecs: count=2, LC3(2) preferred, SBC(1) fallback */
                         2, 0x00, 0x80, 0x00, 0x00,      /* buffer_size: 32768 (u32 LE) */
                         3, 1, 0x80, 0x3e, 0x00, 0x00,   /* sample_rates: count=1, 16000 Hz (u32 LE) */
-                        4, 0x20, 0x00,                  /* max_bitrate: 32 kbps (u16 LE, 40 B/10 ms) */
+                        4, 0x40, 0x00,                  /* max_bitrate: 64 kbps (u16 LE) */
                         5, 1                            /* max_channels: 1 (mono) */
                     };
                     int err = att_server_notify(g_con_handle,
                         ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                         caps, sizeof(caps));
-                    printf("[+] Sent LC3-preferred stream_audio caps 16k/32kbps (%zu bytes), err=%d\n", sizeof(caps), err);
+                    printf("[+] Sent LC3+SBC stream_audio caps 16k/64kbps (%zu bytes), err=%d\n", sizeof(caps), err);
                 } else if (sub == 2) { /* start_streaming */
                     printf("[*] stream_audio start raw:");
                     for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
