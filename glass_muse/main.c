@@ -1046,6 +1046,23 @@ static void flush_sbc_pack(void) {
     }
 }
 
+/* ---- Owner-only gate (mgcommands.h, "Token proof") ----------------------
+ * The Control gate refuses each command before the token proof. These
+ * helpers add the protocol error reply and guard the capture that the
+ * device starts itself (a tap), which sends audio to the connected central. */
+static bool mg_owner_ok(void) {
+    return g_con_handle != HCI_CON_HANDLE_INVALID && mgtp_matched(&g_proof);
+}
+
+static void mg_refuse(uint8_t cmd) {
+    const uint8_t err[3] = { 25, cmd, 6 }; /* mg_command_error, proof_required */
+    printf("[!] MG cmd=0x%02x refused: token proof not matched\n", cmd);
+    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        ctrl_q_push(err, sizeof(err), "error(proof_required)");
+        ctrl_q_flush();
+    }
+}
+
 static void on_mic_sbc_frame(const uint8_t *frame, size_t len) {
     if (len == 0) return;
     if (g_sbc_ok == 0 && g_sbc_pack_len == 0) {
@@ -1077,6 +1094,10 @@ static void ble_request_idle_link(void) {
 
 static void start_mic_streaming(void) {
     if (glass_audio_is_capturing()) return;
+    if (!mg_owner_ok()) {
+        printf("[!] Mic start refused: token proof not matched\n");
+        return;
+    }
     ble_request_fast_link("mic_start");
     if (g_pending_stop_mic && g_sbc_pack_len > 0) {
         /* Finish draining the previous turn cleanly before starting a new one */
@@ -1312,7 +1333,7 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             /* Security gate: only status(10), token_proof(34), and session(0x89, internally gated)
              * are allowed before token proof matches. Blocks unauthenticated mic/audio/video/HUD access. */
             if (buffer[0] != 10 && buffer[0] != 34 && buffer[0] != 0x89 && !mgtp_matched(&g_proof)) {
-                printf("[!] Rejected unauthenticated MG cmd=0x%02x (token_proof required)\n", buffer[0]);
+                mg_refuse(buffer[0]);
                 return 0;
             }
             if (buffer[0] == 1) { /* mg_command_start_mic */
@@ -1560,6 +1581,8 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             g_av_need_ident = false;
             mgtp_reset(&g_proof);
             ctrl_q_clear();
+            if (glass_audio_is_capturing()) glass_audio_stop_capture();
+            if (glass_audio_is_playing()) glass_audio_stop_playback();
             glass_video_stop();
             if (g_power_save) {
                 set_hud_state(HUD_STATE_ADVERTISING, "POWER SAVE");
