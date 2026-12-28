@@ -26,18 +26,16 @@ All requested **official `muse-gadget-sdk/xplat/` upgrades** and **Muse Charm fe
     - Automatic 3 s mtime hot-reload (and UDP `"RELOAD"`) for `/sdcard/muse_avatar.bin` or `.png`/`.jpg`
     - 48 kHz native `AudioTrack` (3x linear upsample, 280 ms jitter buffer, clean 1.5x integer boost, real-time RMS lip-sync)
 
-## 2. Not Yet Deployed (Glass Was Disconnected)
+## 2. Deployed & Verified Running on Glass (Boot Auto-Start Enabled)
 
-During the last build step, `adb devices` showed no connected USB device. Deploy both updated binaries once Glass (`015DB76E0501F016`) is plugged back in:
-
-```bash
-ADB=/Users/jack/Library/Android/sdk/platform-tools/adb
-"$ADB" push /Users/jack/_Projects/GlassHack/glass_muse/glass_muse /data/local/tmp/glass_muse
-"$ADB" shell chmod 755 /data/local/tmp/glass_muse
-"$ADB" push /Users/jack/_Projects/GlassHack/glass_muse/start_muse_charm.sh /data/local/tmp/start_muse_charm.sh
-"$ADB" install -r /Users/jack/_Projects/GlassHack/MuseAvatar/MuseAvatar.apk
-"$ADB" shell sh /data/local/tmp/start_muse_charm.sh 600
-```
+- **`glass_muse`** (`2.5 MB`, PID `6494`, PPID `1`) and **`MuseAvatar.apk`** (`20 KB`, includes `BootReceiver`) are **deployed and running standalone on Glass** (no `task running` needed here).
+- **Boot Auto-Start**: Installed reversible `/system/etc/install-recovery.sh` hook via `glass_muse/install_autostart.sh` (remove with `sh /data/local/tmp/install_autostart.sh --remove`).
+- **Live Startup Verified**:
+  - `mgls_init OK`
+  - `libsbc 16kHz bitpool=14/36B + lc3fx 16kHz 10ms/40B enc=1 dec=1`
+  - `tinyh264=1, libvpx_vp8=1, UDP :49997`
+  - `BTstack WORKING! ADV name: MuseGadget-2676BA (set_up=1)`
+  - Log file on device: `/data/local/tmp/glass_muse.log`
 
 ## 3. On-Device Hardware & Verified Details
 
