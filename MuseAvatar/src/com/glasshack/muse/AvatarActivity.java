@@ -27,6 +27,8 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.VideoView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -77,6 +79,9 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     private volatile long mLastAvatarCheckMs = 0L;
 
     private AvatarView mView;
+    private VideoView mVideoView;
+    private String mActiveMp4 = null;
+    private volatile boolean mVideoPlaying = false;
     private Thread mUdpThread;
     private Thread mAudioThread;
     private Thread mVideoThread;
@@ -105,8 +110,38 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         }
         syncVolumePct();
         loadCustomAvatar(true);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        mVideoView = new VideoView(this);
+        mVideoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+            @Override
+            public void onPrepared(MediaPlayer mp) {
+                mp.setLooping(true);
+                mp.setVolume(0f, 0f); /* silent avatar loop */
+                mVideoPlaying = true;
+            }
+        });
+        mVideoView.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+            @Override
+            public boolean onError(MediaPlayer mp, int what, int extra) {
+                mVideoPlaying = false;
+                return true;
+            }
+        });
+        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        vlp.gravity = android.view.Gravity.CENTER;
+        root.addView(mVideoView, vlp);
+
         mView = new AvatarView(this);
-        setContentView(mView);
+        mView.setBackgroundColor(Color.TRANSPARENT);
+        root.addView(mView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+        updateAvatarVideo();
         if (getIntent() != null && getIntent().getBooleanExtra("play_test_wav", false)) {
             playWavFile("/data/local/tmp/play_decoded.wav");
         }
@@ -156,10 +191,39 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         }
     }
 
+    private void updateAvatarVideo() {
+        if (mVideoView == null) return;
+        String want = (mState == STATE_THINKING) ? "/sdcard/muse_working.mp4" : "/sdcard/muse_idle.mp4";
+        File f = new File(want);
+        if (!f.exists() || f.length() < 1024) {
+            want = "/sdcard/muse_idle.mp4";
+            f = new File(want);
+        }
+        if (!f.exists() || f.length() < 1024) {
+            mVideoPlaying = false;
+            return;
+        }
+        if (want.equals(mActiveMp4) && mVideoPlaying) return;
+        mActiveMp4 = want;
+        final String path = want;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    mVideoView.setVideoPath(path);
+                    mVideoView.start();
+                } catch (Exception ignored) {
+                    mVideoPlaying = false;
+                }
+            }
+        });
+    }
+
     @Override
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         loadCustomAvatar(true);
+        updateAvatarVideo();
         if (intent != null && intent.getBooleanExtra("play_test_wav", false)) {
             playWavFile("/data/local/tmp/play_decoded.wav");
         }
@@ -472,6 +536,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             if (now - mLastAvatarCheckMs > 3000L) {
                 mLastAvatarCheckMs = now;
                 loadCustomAvatar(false);
+                updateAvatarVideo();
             }
 
             /* Smooth spring physics follow accelerometer */
@@ -492,7 +557,11 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             int cx = (int)(w / 2f + mPhysicsX);
             int cy = (int)(h * 0.48f + mPhysicsY + tapBounce);
 
-            c.drawColor(Color.BLACK);
+            if (mVideoPlaying) {
+                c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR);
+            } else {
+                c.drawColor(Color.BLACK);
+            }
 
             double phase = (now % 2400L) / 2400.0 * Math.PI * 2.0;
             float pulse = (float)(0.5 + 0.5 * Math.sin(phase));
@@ -594,6 +663,8 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     c.drawBitmap(frame, null, mRect, mPaint);
                     mPaint.setFilterBitmap(true);
                 }
+            } else if (mVideoPlaying) {
+                /* Hardware-decoded looping Rosé MP4 plays directly underneath! */
             } else if (customImg != null) {
                 /* Priority 2: Full-height crisp Rosé portrait (fills 96% of Glass screen height!) */
                 float aspect = (customImg.getHeight() > 0) ? ((float)customImg.getWidth() / customImg.getHeight()) : 1f;

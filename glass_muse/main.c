@@ -136,16 +136,20 @@ static mgls_workspace_t g_ws;
 static bool g_ws_lent = false;
 
 /* ---- Automatic Muse Avatar Sync (MGDS_DATA=1, /api/gadget/identity) ----- */
-#define AVATAR_STREAM_ID   10
-#define AVATAR_STREAM_IMG  11
-#define AVATAR_OUT_PATH    "/sdcard/muse_avatar.jpg"
+#define AVATAR_STREAM_ID      10
+#define AVATAR_STREAM_IMG     11
+#define AVATAR_STREAM_IDLE    12
+#define AVATAR_STREAM_WORK    13
+#define AVATAR_OUT_PATH       "/sdcard/muse_avatar.jpg"
+#define AVATAR_IDLE_MP4_PATH  "/sdcard/muse_idle.mp4"
+#define AVATAR_WORK_MP4_PATH  "/sdcard/muse_working.mp4"
 
 static uint8_t g_av_req_buf[1024];
 static char g_av_ident_buf[8192];
 static size_t g_av_ident_len = 0;
 static char g_av_img_url[512];
 static char g_av_last_url[512];
-static uint8_t g_av_img_buf[262144];
+static uint8_t g_av_img_buf[2 * 1024 * 1024]; /* 2 MB for MP4 video clips */
 static size_t g_av_img_len = 0;
 static uint32_t g_av_img_status = 0;
 static bool g_av_pending_img = false;
@@ -153,6 +157,25 @@ static bool g_av_synced_once = false;
 static bool g_av_tx_inflight = false;
 static bool g_av_requested_open = false;
 static bool g_av_need_ident = false;
+static int g_av_stage = 0; /* 0=jpg, 1=idle.mp4, 2=working.mp4, 3=done */
+
+static const char *avatar_stage_path(int stage) {
+    if (stage == 0) return AVATAR_OUT_PATH;
+    if (stage == 1) return AVATAR_IDLE_MP4_PATH;
+    return AVATAR_WORK_MP4_PATH;
+}
+
+static const char *avatar_stage_url(int stage) {
+    if (stage == 0) return g_av_img_url;
+    if (stage == 1) return "/api/gadget/identity/avatar?variant=idle&media=video&appearance=dark";
+    return "/api/gadget/identity/avatar?variant=working&media=video&appearance=dark";
+}
+
+static int64_t avatar_stage_stream(int stage) {
+    if (stage == 0) return AVATAR_STREAM_IMG;
+    if (stage == 1) return AVATAR_STREAM_IDLE;
+    return AVATAR_STREAM_WORK;
+}
 
 static void udp_send_reload(void) {
     if (g_udp_fd < 0) {
@@ -168,8 +191,8 @@ static void udp_send_reload(void) {
     }
 }
 
-static void save_avatar_file(const uint8_t *data, size_t len) {
-    int fd = open(AVATAR_OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static void save_avatar_file_to(const char *path, const uint8_t *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         perror("[-] avatar open failed");
         return;
@@ -185,7 +208,7 @@ static void save_avatar_file(const uint8_t *data, size_t len) {
     }
     fsync(fd);
     close(fd);
-    printf("[+] Avatar Sync: saved %zu bytes to %s -> sending RELOAD!\n", len, AVATAR_OUT_PATH);
+    printf("[+] Avatar Sync: saved %zu bytes to %s -> sending RELOAD!\n", len, path);
     udp_send_reload();
 }
 
@@ -243,11 +266,11 @@ static void mgds_cb_data_sent(void *ctx, bool ok) {
     (void)ctx;
     g_av_tx_inflight = false;
     printf("[*] mgds data_sent ok=%d\n", ok ? 1 : 0);
-    if (ok && g_av_pending_img && g_av_img_url[0] != '\0') {
+    if (ok && g_av_pending_img) {
         g_av_pending_img = false;
         g_av_img_len = 0;
         g_av_img_status = 0;
-        avatar_send_request(AVATAR_STREAM_IMG, g_av_img_url);
+        avatar_send_request(avatar_stage_stream(g_av_stage), avatar_stage_url(g_av_stage));
     }
 }
 
@@ -263,7 +286,7 @@ static void mgds_cb_data_message(void *ctx, const uint8_t *msg, uint32_t len) {
             g_av_ident_buf[g_av_ident_len] = '\0';
         }
         if (f.end) {
-            printf("[+] Avatar Sync: identity response (%zu B)\n", g_av_ident_len);
+            printf("[+] Avatar Sync: identity response (%zu B): %.1800s\n", g_av_ident_len, g_av_ident_buf);
             if (json_extract_avatar_url(g_av_ident_buf, g_av_ident_len,
                                         g_av_img_url, sizeof(g_av_img_url))) {
                 printf("[+] Avatar Sync: found URL %s\n", g_av_img_url);
@@ -280,17 +303,25 @@ static void mgds_cb_data_message(void *ctx, const uint8_t *msg, uint32_t len) {
                 printf("[*] Avatar Sync: no avatar URL found in identity JSON\n");
             }
         }
-    } else if (f.stream == AVATAR_STREAM_IMG) {
+    } else if (f.stream == AVATAR_STREAM_IMG || f.stream == AVATAR_STREAM_IDLE || f.stream == AVATAR_STREAM_WORK) {
         if (f.kind == MGC_FRAME_RESPONSE) g_av_img_status = f.status;
         if (f.data && f.len > 0 && g_av_img_len + f.len <= sizeof(g_av_img_buf)) {
             memcpy(g_av_img_buf + g_av_img_len, f.data, f.len);
             g_av_img_len += f.len;
         }
         if (f.end) {
-            printf("[+] Avatar Sync: image done status=%u bytes=%zu\n",
-                   g_av_img_status, g_av_img_len);
+            int stage = (f.stream == AVATAR_STREAM_IMG) ? 0 : (f.stream == AVATAR_STREAM_IDLE ? 1 : 2);
+            printf("[+] Avatar Sync: stage %d done status=%u bytes=%zu\n",
+                   stage, g_av_img_status, g_av_img_len);
             if ((g_av_img_status == 200 || g_av_img_status == 0) && g_av_img_len > 256) {
-                save_avatar_file(g_av_img_buf, g_av_img_len);
+                save_avatar_file_to(avatar_stage_path(stage), g_av_img_buf, g_av_img_len);
+            }
+            if (stage < 2 && strstr(g_av_ident_buf, "video_variants") != NULL) {
+                g_av_stage = stage + 1;
+                g_av_img_len = 0;
+                g_av_img_status = 0;
+                avatar_send_request(avatar_stage_stream(g_av_stage), avatar_stage_url(g_av_stage));
+            } else {
                 strncpy(g_av_last_url, g_av_img_url, sizeof(g_av_last_url) - 1);
                 g_av_synced_once = true;
             }
