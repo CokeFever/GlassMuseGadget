@@ -490,7 +490,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             int w = getWidth();
             int h = getHeight();
             int cx = (int)(w / 2f + mPhysicsX);
-            int cy = (int)(h * 0.42f + mPhysicsY + tapBounce);
+            int cy = (int)(h * 0.40f + mPhysicsY + tapBounce);
 
             c.drawColor(Color.BLACK);
 
@@ -540,9 +540,13 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     break;
             }
 
-            float extra = (st == STATE_RESPONDING) ? vl * 24f : (st == STATE_LISTENING ? pulse * 14f : pulse * 5f);
-            float glowR = 104f + pulse * 14f + extra;
-            float bodyR = 62f + extra * 0.5f;
+            Bitmap vid = mVideoFrame;
+            PixelAvatarPack pp = mPixelPack;
+            Bitmap customImg = mCustomBitmap;
+
+            float extra = (st == STATE_RESPONDING) ? vl * 20f : (st == STATE_LISTENING ? pulse * 12f : pulse * 4f);
+            float bodyR = (customImg != null || pp != null) ? (108f + extra * 0.4f) : (68f + extra * 0.5f);
+            float glowR = bodyR + 30f + pulse * 12f;
 
             mPaint.setShader(new RadialGradient(
                 cx, cy, glowR,
@@ -567,10 +571,6 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             } else {
                 mPaint.setColor(Color.rgb(r, g, b));
                 c.drawCircle(cx, cy, bodyR, mPaint);
-
-                Bitmap vid = mVideoFrame;
-                PixelAvatarPack pp = mPixelPack;
-                Bitmap customImg = mCustomBitmap;
 
                 if (vid != null && (now - mLastVideoMs) < 1500L) {
                     /* Priority 0: Live H.264 / VP8 decoded stream from Muse App */
@@ -685,13 +685,13 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
             mPaint.setTextAlign(Paint.Align.CENTER);
             mPaint.setColor(Color.WHITE);
-            mPaint.setTextSize(34f);
-            c.drawText(title, w / 2f, h * 0.78f, mPaint);
+            mPaint.setTextSize(30f);
+            c.drawText(title, w / 2f, h * 0.86f, mPaint);
 
             mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
             mPaint.setColor(Color.rgb(175, 195, 215));
-            mPaint.setTextSize(20f);
-            c.drawText(mSub, w / 2f, h * 0.87f, mPaint);
+            mPaint.setTextSize(18f);
+            c.drawText(mSub, w / 2f, h * 0.94f, mPaint);
 
             mPaint.setTextSize(16f);
             mPaint.setTextAlign(Paint.Align.LEFT);
