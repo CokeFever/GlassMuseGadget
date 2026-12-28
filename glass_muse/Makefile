@@ -34,11 +34,12 @@ INCLUDES := \
 	-I$(VP8)/src \
 	-I$(VP8)/src/vpx \
 	-I$(VP8)/src/vp8/common \
-	-I$(VP8)/src/vp8/decoder
+	-I$(VP8)/src/vp8/decoder \
+	-I$(XPLAT)/../beken/components/mg_cmd/core
 
 CFLAGS := -O2 -Wall -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -std=gnu99 \
 	-DMGLS_ENABLE_LOG=1 -DMGLS_RELEASE=1 -DuECC_PLATFORM=uECC_arch_other \
-	-DMGSEAL_STREAM=1 -DMGSEAL_EXT_SHA=0 -DMGDS_DATA=0 \
+	-DMGSEAL_STREAM=1 -DMGSEAL_EXT_SHA=0 -DMGDS_DATA=1 \
 	$(INCLUDES)
 
 BTSTACK_SRCS := \
@@ -82,7 +83,8 @@ MGLS_SRCS := \
 
 MGDS_SRCS := \
 	$(MGDS)/src/mg_device_session.c \
-	$(MGDS)/src/mg_session_seal.c
+	$(MGDS)/src/mg_session_seal.c \
+	../muse-gadget-sdk/beken/components/mg_cmd/core/mgc_wire.c
 
 LC3FX_SRCS := $(wildcard $(LC3FX)/src/*.c)
 TH264_SRCS := $(wildcard $(TH264)/src/*.c)

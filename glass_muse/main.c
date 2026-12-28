@@ -38,6 +38,7 @@
 #include "mg_device_session.h"
 #include "mg_link_setup.h"
 #include "mg_token_proof.h"
+#include "mgc_wire.h"
 
 #define GLASS_UART_DEV     "/dev/ttyO1"
 #define GLASS_RFKILL_PATH  "/sys/class/rfkill/rfkill0/state"
@@ -129,8 +130,168 @@ static uint32_t g_up_sample = 0;
 static mgls_t g_setup;
 static mgtp_t g_proof;
 static mgds_t g_session;
+static mgds_data_t g_ds_data;
+static uint8_t g_ds_rx_buf[4096];
 static mgls_workspace_t g_ws;
 static bool g_ws_lent = false;
+
+/* ---- Automatic Muse Avatar Sync (MGDS_DATA=1, /api/gadget/identity) ----- */
+#define AVATAR_STREAM_ID   10
+#define AVATAR_STREAM_IMG  11
+#define AVATAR_OUT_PATH    "/sdcard/muse_avatar.jpg"
+
+static uint8_t g_av_req_buf[1024];
+static char g_av_ident_buf[8192];
+static size_t g_av_ident_len = 0;
+static char g_av_img_url[512];
+static char g_av_last_url[512];
+static uint8_t g_av_img_buf[262144];
+static size_t g_av_img_len = 0;
+static uint32_t g_av_img_status = 0;
+static bool g_av_pending_img = false;
+static bool g_av_synced_once = false;
+static bool g_av_tx_inflight = false;
+
+static void udp_send_reload(void) {
+    if (g_udp_fd < 0) {
+        g_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        memset(&g_udp_addr, 0, sizeof(g_udp_addr));
+        g_udp_addr.sin_family = AF_INET;
+        g_udp_addr.sin_port = htons(49999);
+        g_udp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (g_udp_fd >= 0) {
+        sendto(g_udp_fd, "RELOAD", 6, 0,
+               (struct sockaddr *)&g_udp_addr, sizeof(g_udp_addr));
+    }
+}
+
+static void save_avatar_file(const uint8_t *data, size_t len) {
+    int fd = open(AVATAR_OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        perror("[-] avatar open failed");
+        return;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n <= 0) {
+            close(fd);
+            return;
+        }
+        off += (size_t)n;
+    }
+    fsync(fd);
+    close(fd);
+    printf("[+] Avatar Sync: saved %zu bytes to %s -> sending RELOAD!\n", len, AVATAR_OUT_PATH);
+    udp_send_reload();
+}
+
+static bool json_extract_avatar_url(const char *json, size_t len, char *out, size_t cap) {
+    /* Prefer "dark" URL (matches Glass black OLED background), fallback to "light" */
+    const char *keys[2] = { "\"dark\":\"", "\"light\":\"" };
+    for (int k = 0; k < 2; k++) {
+        const char *p = strstr(json, keys[k]);
+        if (!p || (size_t)(p - json) >= len) continue;
+        p += strlen(keys[k]);
+        const char *end = strchr(p, '"');
+        if (!end) continue;
+        size_t ulen = (size_t)(end - p);
+        if (ulen > 28 && strncmp(p, "/api/gadget/identity/avatar?", 28) == 0 && ulen + 32 < cap) {
+            memcpy(out, p, ulen);
+            out[ulen] = '\0';
+            /* Request JPEG rendition so Android 4.4 BitmapFactory decodes natively */
+            if (strstr(json, "jpeg") != NULL && strstr(out, "format=") == NULL) {
+                strncat(out, "&size=512&format=jpeg", cap - strlen(out) - 1);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void avatar_send_request(int64_t stream_id, const char *path) {
+    if (g_av_tx_inflight) return;
+    size_t n = mgc_wire_request(g_av_req_buf, sizeof(g_av_req_buf),
+                                MGC_SERVICE_GADGET, stream_id,
+                                "GET", path, NULL, 0, NULL, 0, true);
+    if (n > 0 && mgds_can_send(&g_session, (uint32_t)n)) {
+        if (mgds_send(&g_session, g_av_req_buf, (uint32_t)n) == MGDS_OK) {
+            g_av_tx_inflight = true;
+            printf("[+] Avatar Sync: sent GET %s (stream=%lld, %zu B)\n",
+                   path, (long long)stream_id, n);
+        }
+    }
+}
+
+static void mgds_cb_data_state(void *ctx, uint8_t state, uint16_t epoch) {
+    (void)ctx;
+    printf("[+] mgds data_state=%u epoch=%u\n", state, epoch);
+    if (state == 2 /* mg_session_state_open */ && !g_av_synced_once) {
+        g_av_ident_len = 0;
+        g_av_pending_img = false;
+        avatar_send_request(AVATAR_STREAM_ID, "/api/gadget/identity");
+    }
+}
+
+static void mgds_cb_data_sent(void *ctx, bool ok) {
+    (void)ctx;
+    g_av_tx_inflight = false;
+    printf("[*] mgds data_sent ok=%d\n", ok ? 1 : 0);
+    if (ok && g_av_pending_img && g_av_img_url[0] != '\0') {
+        g_av_pending_img = false;
+        g_av_img_len = 0;
+        g_av_img_status = 0;
+        avatar_send_request(AVATAR_STREAM_IMG, g_av_img_url);
+    }
+}
+
+static void mgds_cb_data_message(void *ctx, const uint8_t *msg, uint32_t len) {
+    (void)ctx;
+    mgc_frame_t f;
+    if (mgc_wire_parse(msg, len, &f) != 0) return;
+
+    if (f.stream == AVATAR_STREAM_ID) {
+        if (f.data && f.len > 0 && g_av_ident_len + f.len < sizeof(g_av_ident_buf)) {
+            memcpy(g_av_ident_buf + g_av_ident_len, f.data, f.len);
+            g_av_ident_len += f.len;
+            g_av_ident_buf[g_av_ident_len] = '\0';
+        }
+        if (f.end) {
+            printf("[+] Avatar Sync: identity response (%zu B)\n", g_av_ident_len);
+            if (json_extract_avatar_url(g_av_ident_buf, g_av_ident_len,
+                                        g_av_img_url, sizeof(g_av_img_url))) {
+                printf("[+] Avatar Sync: found URL %s\n", g_av_img_url);
+                if (strcmp(g_av_img_url, g_av_last_url) != 0) {
+                    if (!g_av_tx_inflight) {
+                        g_av_img_len = 0;
+                        g_av_img_status = 0;
+                        avatar_send_request(AVATAR_STREAM_IMG, g_av_img_url);
+                    } else {
+                        g_av_pending_img = true;
+                    }
+                }
+            } else {
+                printf("[*] Avatar Sync: no avatar URL found in identity JSON\n");
+            }
+        }
+    } else if (f.stream == AVATAR_STREAM_IMG) {
+        if (f.kind == MGC_FRAME_RESPONSE) g_av_img_status = f.status;
+        if (f.data && f.len > 0 && g_av_img_len + f.len <= sizeof(g_av_img_buf)) {
+            memcpy(g_av_img_buf + g_av_img_len, f.data, f.len);
+            g_av_img_len += f.len;
+        }
+        if (f.end) {
+            printf("[+] Avatar Sync: image done status=%u bytes=%zu\n",
+                   g_av_img_status, g_av_img_len);
+            if ((g_av_img_status == 200 || g_av_img_status == 0) && g_av_img_len > 256) {
+                save_avatar_file(g_av_img_buf, g_av_img_len);
+                strncpy(g_av_last_url, g_av_img_url, sizeof(g_av_last_url) - 1);
+                g_av_synced_once = true;
+            }
+        }
+    }
+}
 
 static uint8_t g_adv_data[31];
 static uint8_t g_adv_len = 0;
@@ -664,6 +825,12 @@ static const mgds_port_t g_mgds_port = {
     .expires = NULL,
     .commit_expires = NULL,
     .clear = mgds_cb_clear,
+    .data_state = mgds_cb_data_state,
+    .data = &g_ds_data,
+    .data_message = mgds_cb_data_message,
+    .data_piece = NULL,
+    .data_end = NULL,
+    .data_sent = mgds_cb_data_sent,
 };
 
 static const mgls_config_t g_mgls_cfg = {
@@ -1355,6 +1522,7 @@ int main(int argc, char **argv) {
     }
     mgtp_init(&g_proof, &g_mgtp_plat);
     mgds_init(&g_session, &g_mgds_port);
+    mgds_data_attach(&g_session, g_ds_rx_buf, sizeof(g_ds_rx_buf));
 
     printf("=== glass_muse: Google Glass BCM4330 -> Muse Gadget BLE ===\n");
     printf("[*] BD_ADDR: %02x:%02x:%02x:%02x:%02x:%02x | set_up=%d | sdk_token=%s\n",

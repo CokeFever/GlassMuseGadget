@@ -245,7 +245,7 @@ void glass_audio_poll_capture(void) {
     int frames = (int)x.result;
     g_cap_frames_total += (uint32_t)frames;
     for (int i = 0; i < frames; i++) {
-        int32_t boosted = (int32_t)raw[i * g_cap_channels] * 4; /* clean 4x gain (no clipping!) */
+        int32_t boosted = (int32_t)raw[i * g_cap_channels] * 6; /* balanced 6x gain (clear STT, minimal clipping) */
         if (boosted > 32767) boosted = 32767;
         else if (boosted < -32768) boosted = -32768;
         int16_t s = (int16_t)boosted;
