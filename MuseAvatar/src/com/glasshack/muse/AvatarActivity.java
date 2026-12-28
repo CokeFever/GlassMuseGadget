@@ -490,7 +490,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             int w = getWidth();
             int h = getHeight();
             int cx = (int)(w / 2f + mPhysicsX);
-            int cy = (int)(h * 0.40f + mPhysicsY + tapBounce);
+            int cy = (int)(h * 0.48f + mPhysicsY + tapBounce);
 
             c.drawColor(Color.BLACK);
 
@@ -543,18 +543,21 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             Bitmap vid = mVideoFrame;
             PixelAvatarPack pp = mPixelPack;
             Bitmap customImg = mCustomBitmap;
+            boolean hasFullAvatar = (customImg != null || pp != null || (vid != null && (now - mLastVideoMs) < 1500L));
 
             float extra = (st == STATE_RESPONDING) ? vl * 20f : (st == STATE_LISTENING ? pulse * 12f : pulse * 4f);
-            float bodyR = (customImg != null || pp != null) ? (108f + extra * 0.4f) : (68f + extra * 0.5f);
+            float bodyR = 68f + extra * 0.5f;
             float glowR = bodyR + 30f + pulse * 12f;
 
-            mPaint.setShader(new RadialGradient(
-                cx, cy, glowR,
-                new int[] { Color.argb(230, r, g, b), Color.argb(100, r, g, b), Color.argb(0, r, g, b) },
-                new float[] { 0.48f, 0.75f, 1.0f },
-                Shader.TileMode.CLAMP));
-            c.drawCircle(cx, cy, glowR, mPaint);
-            mPaint.setShader(null);
+            if (!hasFullAvatar && st != STATE_CAMERA) {
+                mPaint.setShader(new RadialGradient(
+                    cx, cy, glowR,
+                    new int[] { Color.argb(230, r, g, b), Color.argb(100, r, g, b), Color.argb(0, r, g, b) },
+                    new float[] { 0.48f, 0.75f, 1.0f },
+                    Shader.TileMode.CLAMP));
+                c.drawCircle(cx, cy, glowR, mPaint);
+                mPaint.setShader(null);
+            }
 
             c.save();
             c.rotate(mPhysicsAngle, cx, cy);
@@ -568,49 +571,49 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 mPaint.setStyle(Paint.Style.FILL);
                 mPaint.setColor(Color.rgb(255, 255, 255));
                 c.drawCircle(cx, cy, 18f, mPaint);
+            } else if (vid != null && (now - mLastVideoMs) < 1500L) {
+                /* Priority 0: Live H.264 / VP8 decoded stream filling height */
+                float sz = h * 0.94f;
+                mRect.set(cx - sz / 2f, cy - sz / 2f, cx + sz / 2f, cy + sz / 2f);
+                c.drawBitmap(vid, null, mRect, mPaint);
+            } else if (pp != null) {
+                /* Priority 1: Official MSPIX01 / MSPIX02 Pixel Avatar Pack filling height */
+                int act = PixelAvatarPack.ACTION_IDLE;
+                if (st == STATE_LISTENING) act = PixelAvatarPack.ACTION_LISTENING;
+                else if (st == STATE_THINKING) act = PixelAvatarPack.ACTION_THINKING;
+                else if (st == STATE_RESPONDING || vl > 0.05f) act = PixelAvatarPack.ACTION_SPEAKING;
+                else if (tapActive) act = PixelAvatarPack.ACTION_TAP;
+                else if (st == STATE_DONE) act = PixelAvatarPack.ACTION_HAPPY;
+                else if (st == STATE_ERROR) act = PixelAvatarPack.ACTION_ERROR;
+                Bitmap frame = pp.getFrame(act, now);
+                if (frame != null) {
+                    float bob = (float)(Math.sin(phase) * 4.0);
+                    float sz = h * 0.90f;
+                    mPaint.setFilterBitmap(false);
+                    mRect.set(cx - sz / 2f, cy - sz / 2f + bob, cx + sz / 2f, cy + sz / 2f + bob);
+                    c.drawBitmap(frame, null, mRect, mPaint);
+                    mPaint.setFilterBitmap(true);
+                }
+            } else if (customImg != null) {
+                /* Priority 2: Full-height crisp Rosé portrait (fills 96% of Glass screen height!) */
+                float aspect = (customImg.getHeight() > 0) ? ((float)customImg.getWidth() / customImg.getHeight()) : 1f;
+                float drawH = h * 0.96f;
+                float drawW = drawH * aspect;
+                if (drawW > w * 0.96f) {
+                    drawW = w * 0.96f;
+                    drawH = drawW / aspect;
+                }
+                float breathe = 1f + (st == STATE_RESPONDING ? vl * 0.03f : pulse * 0.01f);
+                float fw = drawW * breathe;
+                float fh = drawH * breathe;
+                mRect.set(cx - fw / 2f, cy - fh / 2f, cx + fw / 2f, cy + fh / 2f);
+                mPaint.setFilterBitmap(true);
+                c.drawBitmap(customImg, null, mRect, mPaint);
             } else {
                 mPaint.setColor(Color.rgb(r, g, b));
                 c.drawCircle(cx, cy, bodyR, mPaint);
 
-                if (vid != null && (now - mLastVideoMs) < 1500L) {
-                    /* Priority 0: Live H.264 / VP8 decoded stream from Muse App */
-                    c.save();
-                    Path clip = new Path();
-                    float imgR = bodyR - 3f;
-                    clip.addCircle(cx, cy, imgR, Path.Direction.CW);
-                    c.clipPath(clip);
-                    mRect.set(cx - imgR, cy - imgR, cx + imgR, cy + imgR);
-                    c.drawBitmap(vid, null, mRect, mPaint);
-                    c.restore();
-                } else if (pp != null) {
-                    /* Priority 1: Official MSPIX01 / MSPIX02 Pixel Avatar Pack */
-                    int act = PixelAvatarPack.ACTION_IDLE;
-                    if (st == STATE_LISTENING) act = PixelAvatarPack.ACTION_LISTENING;
-                    else if (st == STATE_THINKING) act = PixelAvatarPack.ACTION_THINKING;
-                    else if (st == STATE_RESPONDING || vl > 0.05f) act = PixelAvatarPack.ACTION_SPEAKING;
-                    else if (tapActive) act = PixelAvatarPack.ACTION_TAP;
-                    else if (st == STATE_DONE) act = PixelAvatarPack.ACTION_HAPPY;
-                    else if (st == STATE_ERROR) act = PixelAvatarPack.ACTION_ERROR;
-                    Bitmap frame = pp.getFrame(act, now);
-                    if (frame != null) {
-                        float bob = (float)(Math.sin(phase) * 4.0);
-                        float sz = bodyR * 1.75f;
-                        mPaint.setFilterBitmap(false);
-                        mRect.set(cx - sz / 2f, cy - sz / 2f + bob, cx + sz / 2f, cy + sz / 2f + bob);
-                        c.drawBitmap(frame, null, mRect, mPaint);
-                        mPaint.setFilterBitmap(true);
-                    }
-                } else if (customImg != null) {
-                    /* Priority 2: Custom PNG/JPG avatar clipped in circle */
-                    c.save();
-                    Path clip = new Path();
-                    float imgR = bodyR - 4f;
-                    clip.addCircle(cx, cy, imgR, Path.Direction.CW);
-                    c.clipPath(clip);
-                    mRect.set(cx - imgR, cy - imgR, cx + imgR, cy + imgR);
-                    c.drawBitmap(customImg, null, mRect, mPaint);
-                    c.restore();
-                } else {
+                {
                     /* Priority 3: Built-in animated Muse Charm face */
                     mPaint.setColor(Color.rgb(12, 16, 26));
                     mRect.set(cx - 42, cy - 32, cx + 42, cy + 32);
@@ -682,25 +685,52 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             }
             c.restore();
 
-            mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-            mPaint.setTextAlign(Paint.Align.CENTER);
-            mPaint.setColor(Color.WHITE);
-            mPaint.setTextSize(30f);
-            c.drawText(title, w / 2f, h * 0.86f, mPaint);
+            /* Clean sleek bottom glowing state edge bar (replaces halo & removes debug text!) */
+            float barH = (st == STATE_RESPONDING) ? (6f + vl * 10f) :
+                         (st == STATE_LISTENING) ? (7f + pulse * 5f) :
+                         (st == STATE_THINKING || st == STATE_ERROR || st == STATE_ADVERTISING) ? (5f + pulse * 3f) : 4f;
+            float glowH = barH + 18f;
+            /* Soft upward edge glow along the entire bottom frame */
+            mPaint.setShader(new android.graphics.LinearGradient(
+                0, h - glowH, 0, h,
+                new int[] { Color.argb(0, r, g, b), Color.argb(170, r, g, b), Color.argb(255, r, g, b) },
+                new float[] { 0f, 0.72f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawRect(0, h - glowH, w, h, mPaint);
+            mPaint.setShader(null);
 
+            /* Bright solid core line */
+            mPaint.setColor(Color.rgb(r, g, b));
+            c.drawRect(0, h - barH, w, h, mPaint);
+
+            /* Animated scanning dot/pulse along bottom bar when thinking/listening */
+            if (st == STATE_THINKING) {
+                float sx = (float)(0.5 + 0.5 * Math.sin(phase * 3.0)) * (w - 120f);
+                mPaint.setColor(Color.argb(230, 240, 200, 255));
+                mRect.set(sx, h - barH - 2f, sx + 120f, h);
+                c.drawRoundRect(mRect, 4, 4, mPaint);
+            } else if (st == STATE_LISTENING) {
+                float halfW = (w * 0.28f) + pulse * (w * 0.16f);
+                mPaint.setColor(Color.argb(230, 170, 255, 200));
+                mRect.set(w / 2f - halfW, h - barH - 2f, w / 2f + halfW, h);
+                c.drawRoundRect(mRect, 4, 4, mPaint);
+            }
+
+            /* Only show text status for non-full-screen built-in mode or transient states */
+            if (!hasFullAvatar || st == STATE_ADVERTISING || st == STATE_CONFIRM || st == STATE_ERROR || st == STATE_CAMERA) {
+                mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+                mPaint.setTextAlign(Paint.Align.CENTER);
+                mPaint.setColor(Color.argb(235, 255, 255, 255));
+                mPaint.setTextSize(26f);
+                c.drawText(title, w / 2f, h - glowH - 14f, mPaint);
+            }
+
+            /* Minimal corner battery % only (top-left CUSTOM IMG text removed!) */
             mPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-            mPaint.setColor(Color.rgb(175, 195, 215));
-            mPaint.setTextSize(18f);
-            c.drawText(mSub, w / 2f, h * 0.94f, mPaint);
-
             mPaint.setTextSize(16f);
-            mPaint.setTextAlign(Paint.Align.LEFT);
-            mPaint.setColor(Color.rgb(130, 150, 170));
-            c.drawText("GLASS X MUSE  [" + mAvatarMode + "]", 24, 34, mPaint);
-
             mPaint.setTextAlign(Paint.Align.RIGHT);
-            mPaint.setColor(Color.rgb(150, 255, 185));
-            c.drawText(mBatt + "%", w - 24, 34, mPaint);
+            mPaint.setColor(Color.argb(170, 150, 255, 185));
+            c.drawText(mBatt + "%", w - 18, 28, mPaint);
 
             /* Touchpad volume HUD overlay */
             if (now < mVolumeShowUntil) {
