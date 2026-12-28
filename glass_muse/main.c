@@ -238,7 +238,7 @@ static void load_creds_k(void) {
     fclose(fp);
     if (!g_has_proof_k && access_len > 0) {
         char node_id[32];
-        snprintf(node_id, sizeof(node_id), "glass-%02x%02x%02x",
+        snprintf(node_id, sizeof(node_id), "gadget-%02x%02x%02x",
                  g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
         /* Derive fallback K using bd_addr hex if stored without proof_k */
         if (mgtp_derive_key(access, access_len, node_id, strlen(node_id), g_proof_k) == 0) {
@@ -563,7 +563,7 @@ static int mgds_cb_get_k(void *ctx, uint8_t k[32]) {
 
 static int mgds_cb_node_id(void *ctx, char node[MGDS_NODE_MAX], uint8_t *len) {
     (void)ctx;
-    int n = snprintf(node, MGDS_NODE_MAX, "glass-%02x%02x%02x",
+    int n = snprintf(node, MGDS_NODE_MAX, "gadget-%02x%02x%02x",
                      g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
     if (n <= 0 || n >= (int)MGDS_NODE_MAX) return MGDS_FAIL;
     *len = (uint8_t)n;
