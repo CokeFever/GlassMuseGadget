@@ -239,11 +239,16 @@ bool glass_audio_is_capturing(void) {
 }
 
 bool glass_audio_vad_should_stop(uint32_t now_ms) {
+    (void)now_ms; /* always use same CLOCK_MONOTONIC source as g_cap_start_ms */
     if (!g_capturing) return false;
-    uint32_t elapsed = now_ms - g_cap_start_ms;
-    if (elapsed > 12000) return true; /* 12s safety cap */
+    uint32_t now = audio_now_ms();
+    uint32_t elapsed = now - g_cap_start_ms;
+    if (elapsed > 12000) {
+        printf("[*] VAD: 12s safety cap -> auto stop (%u ms)\n", elapsed);
+        return true;
+    }
     if (elapsed < 1200) return false; /* minimum 1.2s listening grace */
-    if (g_cap_speech_seen && (now_ms - g_cap_last_voice_ms) >= 1300) {
+    if (g_cap_speech_seen && (now - g_cap_last_voice_ms) >= 1300) {
         printf("[+] VAD: 1.3s silence after speech -> auto stop (%u ms)\n", elapsed);
         return true;
     }
