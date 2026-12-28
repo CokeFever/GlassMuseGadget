@@ -1369,7 +1369,9 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
         case HCI_EVENT_LE_META:
             if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
                 g_con_handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
-                printf("[+] BLE CONNECTED! handle=0x%04x\n", g_con_handle);
+                printf("[+] BLE CONNECTED! handle=0x%04x -> requesting fast 7.5-15ms conn interval!\n", g_con_handle);
+                /* Speed up BLE 4.0 playback & mic 3-4x (fixes starvation after sentence #1!) */
+                gap_request_connection_parameter_update(g_con_handle, 6, 12, 0, 400);
                 mgls_connected(&g_setup, now_ms());
                 mgtp_reset(&g_proof);
             }
