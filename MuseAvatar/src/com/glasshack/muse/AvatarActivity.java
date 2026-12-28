@@ -410,10 +410,10 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     final int inRate = 16000;
                     final int outRate = 48000;
                     final int up = outRate / inRate;
-                    final int prebufBytes = (outRate * 2 * 250) / 1000; /* 250ms snappy start + 128KB AudioTrack */
+                    final int prebufBytes = (outRate * 2 * 1200) / 1000; /* 1.2s smooth long-reply buffer */
                     int minBuf = AudioTrack.getMinBufferSize(
                         outRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                    int bufSize = Math.max(minBuf * 8, 131072);
+                    int bufSize = Math.max(minBuf * 12, 196608);
                     track = new AudioTrack(
                         AudioManager.STREAM_MUSIC, outRate,
                         AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
