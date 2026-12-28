@@ -1053,8 +1053,23 @@ static void on_mic_sbc_frame(const uint8_t *frame, size_t len) {
     }
 }
 
+static void ble_request_fast_link(const char *why) {
+    if (g_con_handle == HCI_CON_HANDLE_INVALID) return;
+    /* Official muse-gadget-sdk streaming profile: 7.5-15ms interval, latency=0! */
+    printf("[+] BLE link boost (%s) -> requesting 7.5-15ms, latency=0\n", why);
+    gap_request_connection_parameter_update(g_con_handle, 6, 12, 0, 400);
+}
+
+static void ble_request_idle_link(void) {
+    if (g_con_handle == HCI_CON_HANDLE_INVALID) return;
+    /* Power-saving idle profile matching beken/lc_ble_bk.c: 30-50ms, latency=4 */
+    printf("[*] BLE link idle -> relaxing to 30-50ms, latency=4\n");
+    gap_request_connection_parameter_update(g_con_handle, 24, 40, 4, 500);
+}
+
 static void start_mic_streaming(void) {
     if (glass_audio_is_capturing()) return;
+    ble_request_fast_link("mic_start");
     if (g_pending_stop_mic && g_sbc_pack_len > 0) {
         /* Finish draining the previous turn cleanly before starting a new one */
         send_stop_and_button_up();
@@ -1228,6 +1243,7 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                     }
                     printf("[+] stream_audio start parsed: codec=%u (%s) fbytes=%u\n",
                            codec, codec == GLASS_AUDIO_CODEC_LC3 ? "LC3" : "SBC", fbytes);
+                    ble_request_fast_link("playback_start");
                     glass_audio_start_playback_codec(codec, 16000, fbytes);
                     set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
                     /* Reliably notify buffer_update (via coalesced ctrl_q) so phone never stalls! */
@@ -1241,6 +1257,7 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                     const uint8_t end_pkt[] = { 29, 3, 0 };
                     ctrl_q_push(end_pkt, sizeof(end_pkt), "stream_end");
                     ctrl_q_flush();
+                    if (!glass_audio_is_capturing()) ble_request_idle_link();
                     set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
                 } else if (sub == 4) { /* request_buffer_update */
                     ctrl_q_push_buf_update(glass_audio_playback_free_bytes(),
@@ -1379,6 +1396,9 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
                 uint16_t tmo = hci_subevent_le_connection_update_complete_get_supervision_timeout(packet);
                 printf("[*] BLE conn params updated: status=%u interval=%.2fms latency=%u timeout=%ums\n",
                        st, ci * 1.25, lat, tmo * 10);
+                if ((lat > 0 || ci > 16) && (glass_audio_is_playing() || glass_audio_is_capturing())) {
+                    ble_request_fast_link("keep_streaming_low_latency");
+                }
             }
             break;
         }
