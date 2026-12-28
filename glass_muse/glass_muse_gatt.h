@@ -1,10 +1,10 @@
 
 // clang-format off
-// /Users/jack/_Projects/GlassHack/glass_muse/glass_muse_gatt.h generated from /Users/jack/_Projects/GlassHack/glass_muse/glass_muse.gatt for BTstack
+// glass_muse/glass_muse_gatt.h generated from glass_muse/glass_muse.gatt for BTstack
 // it needs to be regenerated when the .gatt file is updated. 
 
-// To generate /Users/jack/_Projects/GlassHack/glass_muse/glass_muse_gatt.h:
-// /Users/jack/_Projects/GlassHack/btstack/tool/compile_gatt.py /Users/jack/_Projects/GlassHack/glass_muse/glass_muse.gatt /Users/jack/_Projects/GlassHack/glass_muse/glass_muse_gatt.h
+// To generate glass_muse/glass_muse_gatt.h:
+// btstack/tool/compile_gatt.py glass_muse/glass_muse.gatt glass_muse/glass_muse_gatt.h
 
 // att db format version 1
 
