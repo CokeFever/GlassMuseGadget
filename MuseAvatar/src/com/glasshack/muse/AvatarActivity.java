@@ -24,11 +24,13 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.Process;
 import android.view.KeyEvent;
+import android.graphics.SurfaceTexture;
 import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
-import android.widget.VideoView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -79,7 +81,10 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     private volatile long mLastAvatarCheckMs = 0L;
 
     private AvatarView mView;
-    private VideoView mVideoView;
+    private WaveView mWaveView;
+    private TextureView mTextureView;
+    private MediaPlayer mMediaPlayer;
+    private Surface mVideoSurface;
     private String mActiveMp4 = null;
     private volatile boolean mVideoPlaying = false;
     private Thread mUdpThread;
@@ -114,27 +119,39 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        mVideoView = new VideoView(this);
-        mVideoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+        /* Layer 1 (Back): Giant dreamy 30% translucent flowing wave aura */
+        mWaveView = new WaveView(this);
+        root.addView(mWaveView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        /* Layer 2 (Middle): Hardware-decoded 30 FPS Rosé MP4 (TextureView sits IN FRONT of wave!) */
+        mTextureView = new TextureView(this);
+        mTextureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
-            public void onPrepared(MediaPlayer mp) {
-                mp.setLooping(true);
-                mp.setVolume(0f, 0f); /* silent avatar loop */
-                mVideoPlaying = true;
+            public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+                mVideoSurface = new Surface(st);
+                updateAvatarVideo();
             }
-        });
-        mVideoView.setOnErrorListener(new MediaPlayer.OnErrorListener() {
             @Override
-            public boolean onError(MediaPlayer mp, int what, int extra) {
-                mVideoPlaying = false;
+            public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {}
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                releaseMediaPlayer();
+                if (mVideoSurface != null) {
+                    mVideoSurface.release();
+                    mVideoSurface = null;
+                }
                 return true;
             }
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture st) {}
         });
-        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        /* Centered square (360x360) leaves 140px wings on left & right so waves flow behind Rosé! */
+        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(360, 360);
         vlp.gravity = android.view.Gravity.CENTER;
-        root.addView(mVideoView, vlp);
+        root.addView(mTextureView, vlp);
 
+        /* Layer 3 (Top): Minimalist state label, battery %, volume bar & non-MP4 fallbacks */
         mView = new AvatarView(this);
         mView.setBackgroundColor(Color.TRANSPARENT);
         root.addView(mView, new FrameLayout.LayoutParams(
@@ -191,8 +208,17 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         }
     }
 
+    private void releaseMediaPlayer() {
+        mVideoPlaying = false;
+        if (mMediaPlayer != null) {
+            try { mMediaPlayer.stop(); } catch (Exception ignored) {}
+            try { mMediaPlayer.release(); } catch (Exception ignored) {}
+            mMediaPlayer = null;
+        }
+    }
+
     private void updateAvatarVideo() {
-        if (mVideoView == null) return;
+        if (mVideoSurface == null) return;
         String want = (mState == STATE_THINKING) ? "/sdcard/muse_working.mp4" : "/sdcard/muse_idle.mp4";
         File f = new File(want);
         if (!f.exists() || f.length() < 1024) {
@@ -200,18 +226,39 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             f = new File(want);
         }
         if (!f.exists() || f.length() < 1024) {
-            mVideoPlaying = false;
+            releaseMediaPlayer();
             return;
         }
-        if (want.equals(mActiveMp4) && mVideoPlaying) return;
+        if (want.equals(mActiveMp4) && mVideoPlaying && mMediaPlayer != null) return;
         mActiveMp4 = want;
         final String path = want;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    mVideoView.setVideoPath(path);
-                    mVideoView.start();
+                    releaseMediaPlayer();
+                    if (mVideoSurface == null) return;
+                    MediaPlayer mp = new MediaPlayer();
+                    mp.setSurface(mVideoSurface);
+                    mp.setDataSource(path);
+                    mp.setLooping(true);
+                    mp.setVolume(0f, 0f);
+                    mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                        @Override
+                        public void onPrepared(MediaPlayer player) {
+                            player.start();
+                            mVideoPlaying = true;
+                        }
+                    });
+                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                        @Override
+                        public boolean onError(MediaPlayer player, int what, int extra) {
+                            mVideoPlaying = false;
+                            return true;
+                        }
+                    });
+                    mp.prepareAsync();
+                    mMediaPlayer = mp;
                 } catch (Exception ignored) {
                     mVideoPlaying = false;
                 }
@@ -628,73 +675,12 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 mPaint.setShader(null);
             }
 
-            /* Background dual-layer translucent flowing wave aura (big & soft ~30% opacity) */
-            float baseH = (st == STATE_RESPONDING) ? (28f + vl * 38f) :
-                          (st == STATE_LISTENING) ? (26f + pulse * 18f) :
-                          (st == STATE_THINKING) ? (24f + pulse * 12f) : 18f;
-            float waveAmp = (st == STATE_RESPONDING) ? (22f + vl * 34f) :
-                            (st == STATE_LISTENING) ? (18f + pulse * 14f) :
-                            (st == STATE_THINKING) ? 16f :
-                            (st == STATE_ERROR || st == STATE_ADVERTISING) ? 14f : 12f;
-            float waveFreq = (st == STATE_THINKING) ? 2.6f : (st == STATE_RESPONDING ? 3.4f : 1.9f);
-            float waveSpeed = (st == STATE_RESPONDING) ? 6.5f : (st == STATE_LISTENING ? 4.2f : (st == STATE_THINKING ? 3.8f : 1.8f));
-            float tSec = (now % 100000L) / 1000f;
-
-            /* Back wave layer (~22% opacity) */
-            Path waveBack = new Path();
-            waveBack.moveTo(0, h);
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH - 28f
-                    - (float)Math.sin(u * Math.PI * waveFreq + tSec * waveSpeed * 0.65f) * waveAmp * 1.25f
-                    - (float)Math.sin(u * Math.PI * (waveFreq * 1.6f) - tSec * waveSpeed * 0.45f) * (waveAmp * 0.5f);
-                waveBack.lineTo(x, wy);
+            /* Background dual-layer translucent flowing wave aura now renders in WaveView (Layer 1, BEHIND Rosé!) */
+            if (mTextureView != null && mVideoPlaying) {
+                mTextureView.setTranslationX(mPhysicsX * 0.8f);
+                mTextureView.setTranslationY(mPhysicsY * 0.8f + tapBounce * 0.7f);
+                mTextureView.setRotation(mPhysicsAngle * 0.5f);
             }
-            waveBack.lineTo(w, h);
-            waveBack.close();
-            mPaint.setShader(new android.graphics.LinearGradient(
-                0, h - baseH - waveAmp * 2.4f - 30f, 0, h,
-                new int[] { Color.argb(0, r, g, b), Color.argb(42, r, g, b), Color.argb(72, r, g, b) },
-                new float[] { 0f, 0.55f, 1f },
-                Shader.TileMode.CLAMP));
-            c.drawPath(waveBack, mPaint);
-            mPaint.setShader(null);
-
-            /* Foreground wave ribbon (~30% opacity) */
-            Path waveFront = new Path();
-            waveFront.moveTo(0, h);
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH
-                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
-                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.4f);
-                waveFront.lineTo(x, wy);
-            }
-            waveFront.lineTo(w, h);
-            waveFront.close();
-            mPaint.setShader(new android.graphics.LinearGradient(
-                0, h - baseH - waveAmp * 1.6f, 0, h,
-                new int[] { Color.argb(18, r, g, b), Color.argb(65, r, g, b), Color.argb(90, r, g, b) },
-                new float[] { 0f, 0.6f, 1f },
-                Shader.TileMode.CLAMP));
-            c.drawPath(waveFront, mPaint);
-            mPaint.setShader(null);
-
-            /* Subtle airy crest line (~35% opacity) */
-            mPaint.setStyle(Paint.Style.STROKE);
-            mPaint.setStrokeWidth(2f);
-            mPaint.setColor(Color.argb(90, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90)));
-            Path crest = new Path();
-            for (int x = 0; x <= w; x += 16) {
-                float u = (float)x / w;
-                float wy = h - baseH
-                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
-                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.4f);
-                if (x == 0) crest.moveTo(x, wy);
-                else crest.lineTo(x, wy);
-            }
-            c.drawPath(crest, mPaint);
-            mPaint.setStyle(Paint.Style.FILL);
 
             c.save();
             c.rotate(mPhysicsAngle, cx, cy);
@@ -860,8 +846,108 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             }
 
             if (mRunning) {
+                if (mWaveView != null) mWaveView.invalidate();
                 postInvalidateDelayed(33);
             }
+        }
+    }
+
+    private class WaveView extends View {
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        WaveView(Context ctx) {
+            super(ctx);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int w = getWidth();
+            int h = getHeight();
+            long now = System.currentTimeMillis();
+            double phase = (now % 2400L) / 2400.0 * Math.PI * 2.0;
+            float pulse = (float)(0.5 + 0.5 * Math.sin(phase));
+            float vl = mVoiceLevel;
+            int st = mState;
+            int r = 25, g = 130, b = 255;
+            switch (st) {
+                case STATE_ADVERTISING: r = 255; g = 165; b = 30; break;
+                case STATE_CONFIRM: r = 60; g = 140; b = 255; break;
+                case STATE_LISTENING: r = 40; g = 255; b = 95; break;
+                case STATE_THINKING: r = 195; g = 80; b = 255; break;
+                case STATE_RESPONDING: r = 55; g = 220; b = 255; break;
+                case STATE_DONE: r = 50; g = 255; b = 155; break;
+                case STATE_ERROR: r = 255; g = 65; b = 65; break;
+                case STATE_CAMERA: r = 255; g = 210; b = 70; break;
+            }
+
+            c.drawColor(Color.BLACK);
+
+            float baseH = (st == STATE_RESPONDING) ? (38f + vl * 48f) :
+                          (st == STATE_LISTENING) ? (36f + pulse * 22f) :
+                          (st == STATE_THINKING) ? (32f + pulse * 16f) : 26f;
+            float waveAmp = (st == STATE_RESPONDING) ? (28f + vl * 38f) :
+                            (st == STATE_LISTENING) ? (24f + pulse * 16f) :
+                            (st == STATE_THINKING) ? 20f :
+                            (st == STATE_ERROR || st == STATE_ADVERTISING) ? 16f : 14f;
+            float waveFreq = (st == STATE_THINKING) ? 2.6f : (st == STATE_RESPONDING ? 3.4f : 1.9f);
+            float waveSpeed = (st == STATE_RESPONDING) ? 6.5f : (st == STATE_LISTENING ? 4.2f : (st == STATE_THINKING ? 3.8f : 1.8f));
+            float tSec = (now % 100000L) / 1000f;
+
+            /* Back wave layer (~24% opacity) */
+            Path waveBack = new Path();
+            waveBack.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH - 36f
+                    - (float)Math.sin(u * Math.PI * waveFreq + tSec * waveSpeed * 0.65f) * waveAmp * 1.3f
+                    - (float)Math.sin(u * Math.PI * (waveFreq * 1.6f) - tSec * waveSpeed * 0.45f) * (waveAmp * 0.55f);
+                waveBack.lineTo(x, wy);
+            }
+            waveBack.lineTo(w, h);
+            waveBack.close();
+            mPaint.setShader(new android.graphics.LinearGradient(
+                0, h - baseH - waveAmp * 2.5f - 38f, 0, h,
+                new int[] { Color.argb(0, r, g, b), Color.argb(46, r, g, b), Color.argb(78, r, g, b) },
+                new float[] { 0f, 0.55f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawPath(waveBack, mPaint);
+            mPaint.setShader(null);
+
+            /* Foreground wave ribbon (~32% opacity) */
+            Path waveFront = new Path();
+            waveFront.moveTo(0, h);
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.42f);
+                waveFront.lineTo(x, wy);
+            }
+            waveFront.lineTo(w, h);
+            waveFront.close();
+            mPaint.setShader(new android.graphics.LinearGradient(
+                0, h - baseH - waveAmp * 1.7f, 0, h,
+                new int[] { Color.argb(20, r, g, b), Color.argb(68, r, g, b), Color.argb(95, r, g, b) },
+                new float[] { 0f, 0.6f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawPath(waveFront, mPaint);
+            mPaint.setShader(null);
+
+            /* Subtle glowing crest line (~36% opacity) */
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setStrokeWidth(2.2f);
+            mPaint.setColor(Color.argb(96, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90)));
+            Path crest = new Path();
+            for (int x = 0; x <= w; x += 16) {
+                float u = (float)x / w;
+                float wy = h - baseH
+                    - (float)Math.sin(u * Math.PI * waveFreq - tSec * waveSpeed) * waveAmp
+                    - (float)Math.cos(u * Math.PI * (waveFreq * 2.0f) + tSec * waveSpeed * 1.1f) * (waveAmp * 0.42f);
+                if (x == 0) crest.moveTo(x, wy);
+                else crest.lineTo(x, wy);
+            }
+            c.drawPath(crest, mPaint);
+            mPaint.setStyle(Paint.Style.FILL);
         }
     }
 }
