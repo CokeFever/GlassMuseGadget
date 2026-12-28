@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "lc3.h"
@@ -54,6 +55,16 @@ static int g_cap_channels = 1;
 static uint32_t g_cap_frames_total = 0;
 static uint32_t g_cap_sbc_sent = 0;
 static int g_cap_peak = 0;
+static int g_cap_chunk_peak = 0;
+static uint32_t g_cap_start_ms = 0;
+static uint32_t g_cap_last_voice_ms = 0;
+static bool g_cap_speech_seen = false;
+
+static uint32_t audio_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
+}
 
 /* Streaming SBC reassembly buffer for decoding arbitrary GATT write sizes */
 static uint8_t g_dec_buf[2048];
@@ -179,6 +190,10 @@ int glass_audio_start_capture_codec(uint8_t codec, glass_audio_sbc_cb_t cb) {
     g_cap_frames_total = 0;
     g_cap_sbc_sent = 0;
     g_cap_peak = 0;
+    g_cap_chunk_peak = 0;
+    g_cap_start_ms = audio_now_ms();
+    g_cap_last_voice_ms = g_cap_start_ms;
+    g_cap_speech_seen = false;
     sbc_reset(&g_sbc_enc);
     if (g_cap_codec == GLASS_AUDIO_CODEC_LC3) {
         g_lc3_enc = lc3_setup_encoder(GLASS_LC3_DT_US, GLASS_PCM_RATE, 0, &g_lc3_enc_mem);
@@ -223,6 +238,22 @@ bool glass_audio_is_capturing(void) {
     return g_capturing;
 }
 
+bool glass_audio_vad_should_stop(uint32_t now_ms) {
+    if (!g_capturing) return false;
+    uint32_t elapsed = now_ms - g_cap_start_ms;
+    if (elapsed > 12000) return true; /* 12s safety cap */
+    if (elapsed < 1200) return false; /* minimum 1.2s listening grace */
+    if (g_cap_speech_seen && (now_ms - g_cap_last_voice_ms) >= 1300) {
+        printf("[+] VAD: 1.3s silence after speech -> auto stop (%u ms)\n", elapsed);
+        return true;
+    }
+    if (!g_cap_speech_seen && elapsed >= 5000) {
+        printf("[*] VAD: no speech for 5s -> auto stop\n");
+        return true;
+    }
+    return false;
+}
+
 void glass_audio_poll_capture(void) {
     if (!g_capturing || g_cap_fd < 0) return;
 
@@ -244,6 +275,7 @@ void glass_audio_poll_capture(void) {
     int need = (g_cap_codec == GLASS_AUDIO_CODEC_LC3) ? GLASS_LC3_SAMPLES : SBC_MAX_SAMPLES;
     int frames = (int)x.result;
     g_cap_frames_total += (uint32_t)frames;
+    int cpeak = 0;
     for (int i = 0; i < frames; i++) {
         int32_t boosted = (int32_t)raw[i * g_cap_channels] * 6; /* balanced 6x gain (clear STT, minimal clipping) */
         if (boosted > 32767) boosted = 32767;
@@ -251,6 +283,7 @@ void glass_audio_poll_capture(void) {
         int16_t s = (int16_t)boosted;
         int a = (s < 0) ? -s : s;
         if (a > g_cap_peak) g_cap_peak = a;
+        if (a > cpeak) cpeak = a;
         g_cap_accum[g_cap_accum_len++] = s;
         if (g_cap_accum_len >= need) {
             uint8_t enc_out[128];
@@ -266,6 +299,11 @@ void glass_audio_poll_capture(void) {
             }
             g_cap_accum_len = 0;
         }
+    }
+    g_cap_chunk_peak = cpeak;
+    if (cpeak > 2200) {
+        g_cap_speech_seen = true;
+        g_cap_last_voice_ms = audio_now_ms();
     }
 }
 

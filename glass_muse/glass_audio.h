@@ -22,6 +22,7 @@ int glass_audio_start_capture_codec(uint8_t codec, glass_audio_sbc_cb_t cb);
 void glass_audio_stop_capture(void);
 void glass_audio_poll_capture(void);
 bool glass_audio_is_capturing(void);
+bool glass_audio_vad_should_stop(uint32_t now_ms);
 
 /* Playback (SBC or LC3 frames from Muse -> UDP 49998 48kHz AudioTrack). */
 int glass_audio_start_playback(uint32_t sample_rate_hz);

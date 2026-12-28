@@ -1095,7 +1095,10 @@ static void poll_glass_button(void) {
             printf("[*] EV_KEY code=%u value=%d\n", ev.code, ev.value);
             if (ev.value == 1) {
                 uint32_t press_ms = now_ms();
-                bool is_double = (g_last_btn_down_ms != 0 && (press_ms - g_last_btn_down_ms) < 400);
+                if (g_last_btn_down_ms != 0 && (press_ms - g_last_btn_down_ms) < 350) {
+                    /* Ignore 2-stage mechanical shutter contact bounce */
+                    continue;
+                }
                 g_last_btn_down_ms = press_ms;
                 g_btn_pressed = 1;
                 if (mgls_prompt_seq(&g_setup) != 0) {
@@ -1103,32 +1106,24 @@ static void poll_glass_button(void) {
                     if (pr != MGLS_PRESS_NONE) {
                         printf("[+] Button confirmed pairing (result=%d)!\n", (int)pr);
                     }
-                } else if (is_double) {
-                    /* Muse Charm double-press: open visual camera / AI snap mode! */
-                    printf("[+] Camera double-press -> Visual AI Capture mode!\n");
-                    set_hud_state((enum glass_hud_state)8, "CAMERA SNAP");
-                    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-                        const uint8_t dbl_pkt[2] = { 11, 2 }; /* double press gesture */
-                        ctrl_q_push(dbl_pkt, sizeof(dbl_pkt), "double_press");
-                        ctrl_q_flush();
-                    }
                 } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-                    set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
-                    const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
-                    ctrl_q_push(pkt, sizeof(pkt), "button_down");
-                    ctrl_q_flush();
-                    if (g_ptt_enabled) start_mic_streaming();
+                    if (glass_audio_is_capturing()) {
+                        /* Second tap manually stops listening early */
+                        printf("[*] Camera tap -> manual stop listening\n");
+                        stop_mic_streaming();
+                    } else {
+                        /* One-Press Talk + Auto-End VAD! */
+                        printf("[+] Camera tap -> START listening (auto-stop on 1.3s silence)\n");
+                        set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
+                        const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
+                        ctrl_q_push(pkt, sizeof(pkt), "button_down");
+                        ctrl_q_flush();
+                        if (g_ptt_enabled) start_mic_streaming();
+                    }
                 }
             } else if (ev.value == 0) {
                 g_btn_pressed = 0;
-                if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd && mgls_prompt_seq(&g_setup) == 0 &&
-                    (int)g_current_hud_state != 8) {
-                    if (glass_audio_is_capturing()) {
-                        stop_mic_streaming();
-                    } else {
-                        send_stop_and_button_up();
-                    }
-                }
+                /* One-Press Talk mode: release does NOT stop recording (VAD handles auto-stop!) */
             }
         }
     }
@@ -1518,6 +1513,9 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     }
 
     glass_audio_poll_capture();
+    if (glass_audio_is_capturing() && glass_audio_vad_should_stop(t)) {
+        stop_mic_streaming();
+    }
     if (g_ctrl_q_count > 0 && g_sbc_pack_len == 0) {
         ctrl_q_flush();
     }
