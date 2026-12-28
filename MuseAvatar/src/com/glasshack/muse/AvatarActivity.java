@@ -373,8 +373,10 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                                 track.write(rem, 0, rem.length);
                                 playing = true;
                             } else if (playing && silentTicks >= 3) {
+                                /* API 19 OMAP4 AudioFlinger safe reset: pause -> flush (not stop) */
+                                track.pause();
                                 track.flush();
-                                track.stop();
+                                prebuf.reset();
                                 playing = false;
                                 prevSample = 0;
                                 mVoiceLevel = 0f;
