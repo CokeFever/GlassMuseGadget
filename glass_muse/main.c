@@ -151,6 +151,7 @@ static uint32_t g_av_img_status = 0;
 static bool g_av_pending_img = false;
 static bool g_av_synced_once = false;
 static bool g_av_tx_inflight = false;
+static bool g_av_requested_open = false;
 
 static void udp_send_reload(void) {
     if (g_udp_fd < 0) {
@@ -231,6 +232,9 @@ static void mgds_cb_data_state(void *ctx, uint8_t state, uint16_t epoch) {
         g_av_ident_len = 0;
         g_av_pending_img = false;
         avatar_send_request(AVATAR_STREAM_ID, "/api/gadget/identity");
+    } else if (state == 0 /* closed */) {
+        /* Avoid hammering open_request(1) if the phone refuses to open VM data */
+        mgds_ask_quiet(&g_session, true);
     }
 }
 
@@ -1331,6 +1335,8 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             g_mg_status_step = 0;
             mgls_disconnected(&g_setup);
             mgds_reset(&g_session, false);
+            g_av_requested_open = false;
+            g_av_tx_inflight = false;
             mgtp_reset(&g_proof);
             ctrl_q_clear();
             glass_video_stop();
@@ -1385,6 +1391,12 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     mgls_poll(&g_setup, t);
     if (mgds_busy(&g_session)) {
         mgds_poll(&g_session, t);
+    }
+    if (!g_av_requested_open && !g_av_synced_once && g_con_handle != HCI_CON_HANDLE_INVALID &&
+        g_session.state == MGDS_STATE_OPEN && !mgds_busy(&g_session)) {
+        g_av_requested_open = true;
+        printf("[+] Avatar Sync: requesting VM session open_request(1)...\n");
+        mgds_open_request(&g_session, true);
     }
 
     uint32_t shown = mgls_prompt_seq(&g_setup);
