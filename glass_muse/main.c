@@ -925,6 +925,23 @@ static bool ctrl_q_push(const uint8_t *data, uint16_t len, const char *label) {
     return true;
 }
 
+static bool ctrl_q_push_buf_update(uint32_t avail, uint32_t rxb) {
+    /* Coalesce: if a buffer_update (29, 5) is already queued, update it in place! */
+    for (int i = 0; i < g_ctrl_q_count; i++) {
+        int idx = (g_ctrl_q_head + i) % CTRL_Q_CAP;
+        if (g_ctrl_q[idx].len == 10 && g_ctrl_q[idx].data[0] == 29 && g_ctrl_q[idx].data[1] == 5) {
+            memcpy(g_ctrl_q[idx].data + 2, &avail, 4);
+            memcpy(g_ctrl_q[idx].data + 6, &rxb, 4);
+            return true;
+        }
+    }
+    uint8_t upd[10];
+    upd[0] = 29; upd[1] = 5;
+    memcpy(upd + 2, &avail, 4);
+    memcpy(upd + 6, &rxb, 4);
+    return ctrl_q_push(upd, sizeof(upd), "buffer_update");
+}
+
 static void ctrl_q_flush(void) {
     while (g_ctrl_q_count > 0) {
         if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_ctrl_cccd) {
@@ -936,7 +953,9 @@ static void ctrl_q_flush(void) {
                                     ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                                     it->data, it->len);
         if (err == ERROR_CODE_SUCCESS) {
-            printf("[+] ctrl_q sent %s (%u B, err=0)\n", it->label ? it->label : "pkt", it->len);
+            if (!(it->len == 10 && it->data[0] == 29 && it->data[1] == 5)) {
+                printf("[+] ctrl_q sent %s (%u B, err=0)\n", it->label ? it->label : "pkt", it->len);
+            }
             g_ctrl_q_head = (g_ctrl_q_head + 1) % CTRL_Q_CAP;
             g_ctrl_q_count--;
         } else {
@@ -1216,35 +1235,23 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                            codec, codec == GLASS_AUDIO_CODEC_LC3 ? "LC3" : "SBC", fbytes);
                     glass_audio_start_playback_codec(codec, 16000, fbytes);
                     set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
-                    /* Immediately notify buffer_update so Muse starts pushing SBC frames */
-                    uint32_t avail = glass_audio_playback_free_bytes();
-                    uint32_t rxb = 0;
-                    uint8_t upd[10];
-                    upd[0] = 29; upd[1] = 5;
-                    memcpy(upd + 2, &avail, 4);
-                    memcpy(upd + 6, &rxb, 4);
-                    att_server_notify(g_con_handle,
-                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                        upd, sizeof(upd));
+                    /* Reliably notify buffer_update (via coalesced ctrl_q) so phone never stalls! */
+                    ctrl_q_push_buf_update(glass_audio_playback_free_bytes(), 0);
+                    ctrl_q_flush();
+                    g_last_buf_upd_ms = now_ms();
                 } else if (sub == 3) { /* stop_streaming */
                     printf("[*] Playback finished: %u SBC bytes received\n",
                            glass_audio_playback_received_bytes());
                     glass_audio_stop_playback();
                     const uint8_t end_pkt[] = { 29, 3, 0 };
-                    att_server_notify(g_con_handle,
-                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                        end_pkt, sizeof(end_pkt));
+                    ctrl_q_push(end_pkt, sizeof(end_pkt), "stream_end");
+                    ctrl_q_flush();
                     set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
                 } else if (sub == 4) { /* request_buffer_update */
-                    uint32_t avail = glass_audio_playback_free_bytes();
-                    uint32_t rxb = glass_audio_playback_received_bytes();
-                    uint8_t upd[10];
-                    upd[0] = 29; upd[1] = 5;
-                    memcpy(upd + 2, &avail, 4);
-                    memcpy(upd + 6, &rxb, 4);
-                    att_server_notify(g_con_handle,
-                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                        upd, sizeof(upd));
+                    ctrl_q_push_buf_update(glass_audio_playback_free_bytes(),
+                                           glass_audio_playback_received_bytes());
+                    ctrl_q_flush();
+                    g_last_buf_upd_ms = now_ms();
                 } else if (sub == 6) { /* flush */
                     glass_audio_flush_playback();
                 }
@@ -1311,20 +1318,12 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 glass_video_feed(buffer, buffer_size);
             } else {
                 glass_audio_feed_sbc(buffer, buffer_size);
-                /* Immediately send buffer_update so the phone streams back-to-back real-time
-                 * instead of stalling on the 200ms heartbeat (which slowed audio 3.1x!). */
+                /* Immediately queue coalesced buffer_update so phone streams full speed with ZERO stalls! */
                 if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-                    uint32_t avail = glass_audio_playback_free_bytes();
-                    uint32_t rxb = glass_audio_playback_received_bytes();
-                    uint8_t upd[10];
-                    upd[0] = 29; upd[1] = 5;
-                    memcpy(upd + 2, &avail, 4);
-                    memcpy(upd + 6, &rxb, 4);
-                    if (att_server_notify(g_con_handle,
-                            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                            upd, sizeof(upd)) == ERROR_CODE_SUCCESS) {
-                        g_last_buf_upd_ms = now_ms();
-                    }
+                    ctrl_q_push_buf_update(glass_audio_playback_free_bytes(),
+                                           glass_audio_playback_received_bytes());
+                    ctrl_q_flush();
+                    g_last_buf_upd_ms = now_ms();
                 }
             }
             return 0;
@@ -1509,18 +1508,11 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     }
 
     if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd &&
-        (t - g_last_buf_upd_ms >= 200)) {
-        /* Official mgcommands.h requirement: send buffer_update at least every 250ms while streaming! */
+        (t - g_last_buf_upd_ms >= 150)) {
         g_last_buf_upd_ms = t;
-        uint32_t avail = glass_audio_playback_free_bytes();
-        uint32_t rxb = glass_audio_playback_received_bytes();
-        uint8_t upd[10];
-        upd[0] = 29; upd[1] = 5;
-        memcpy(upd + 2, &avail, 4);
-        memcpy(upd + 6, &rxb, 4);
-        att_server_notify(g_con_handle,
-            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-            upd, sizeof(upd));
+        ctrl_q_push_buf_update(glass_audio_playback_free_bytes(),
+                               glass_audio_playback_received_bytes());
+        ctrl_q_flush();
     }
 
     glass_audio_poll_capture();
