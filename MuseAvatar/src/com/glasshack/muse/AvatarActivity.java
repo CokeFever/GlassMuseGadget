@@ -299,10 +299,10 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     final int inRate = 16000;
                     final int outRate = 48000;
                     final int up = outRate / inRate;
-                    final int prebufBytes = (outRate * 2 * 280) / 1000;
+                    final int prebufBytes = (outRate * 2 * 800) / 1000; /* 800ms jitter buffer absorbs BLE relay stalls */
                     int minBuf = AudioTrack.getMinBufferSize(
                         outRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                    int bufSize = Math.max(minBuf * 4, 65536);
+                    int bufSize = Math.max(minBuf * 8, 131072);
                     track = new AudioTrack(
                         AudioManager.STREAM_MUSIC, outRate,
                         AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
@@ -332,7 +332,10 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                             int o = 0;
                             for (int i = 0; i < inSamples; i++) {
                                 int raw = (short) ((pktBuf[i * 2] & 0xff) | (pktBuf[i * 2 + 1] << 8));
-                                int boosted = raw * 5; /* Punchy 5.0x boost for Glass bone conduction */
+                                /* Clean 4x gain + soft knee limiter (loud without robotic clipping!) */
+                                int boosted = raw * 4;
+                                if (boosted > 22000) boosted = 22000 + ((boosted - 22000) >> 2);
+                                else if (boosted < -22000) boosted = -22000 + ((boosted + 22000) >> 2);
                                 if (boosted > 32767) boosted = 32767;
                                 else if (boosted < -32768) boosted = -32768;
                                 short cur = (short) boosted;

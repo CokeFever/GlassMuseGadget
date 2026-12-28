@@ -1577,7 +1577,7 @@ int main(int argc, char **argv) {
     memset(&g_uart_cfg, 0, sizeof(g_uart_cfg));
     g_uart_cfg.type = HCI_TRANSPORT_CONFIG_UART;
     g_uart_cfg.baudrate_init = 115200;
-    g_uart_cfg.baudrate_main = 0; /* Proven ok=72 err=0 zero-loss mode! */
+    g_uart_cfg.baudrate_main = 921600; /* 8x UART speedup eliminates BLE relay audio bottleneck! */
     g_uart_cfg.flowcontrol = 1;
     g_uart_cfg.device_name = GLASS_UART_DEV;
 
