@@ -1,0 +1,23 @@
+# Upstream cloned SDKs (clone separately)
+btstack/
+muse-gadget-sdk/
+
+# Build outputs & local signing keys
+glass_muse/build/
+glass_muse/glass_muse
+glass_muse/audio_probe
+glass_muse/rec_pcm
+glass_muse/spk_test
+ble_probe
+MuseAvatar/build/
+MuseAvatar/*.apk
+MuseAvatar/*.apk.idsig
+MuseAvatar/debug.keystore
+
+# Local captured audio/media artifacts & secrets
+*.pcm
+*.wav
+*.sbc
+*.bin
+glass_muse_creds.bin
+.DS_Store

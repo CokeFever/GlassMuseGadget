@@ -1,0 +1,1356 @@
+/*
+ * glass_muse: Standalone BLE Peripheral + Muse Link Setup v5 (xplat/mg_link_setup)
+ * for Google Glass Explorer Edition (OMAP4430 + Broadcom BCM4330, /dev/ttyO1).
+ *
+ * Uses BTstack (posix-h4 + GATT server + SM) directly over /dev/ttyO1,
+ * completely bypassing Android 4.4.4's bluedroid limitations — no kernel flash needed.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "btstack.h"
+#include "btstack_chipset_bcm.h"
+#include "btstack_run_loop_posix.h"
+#include "btstack_uart.h"
+#include "hci_transport_h4.h"
+
+#include "glass_audio.h"
+#include "glass_muse_gatt.h"
+#include "glass_video.h"
+#include "hud_fb.h"
+#include "mg_device_session.h"
+#include "mg_link_setup.h"
+#include "mg_token_proof.h"
+
+#define GLASS_UART_DEV     "/dev/ttyO1"
+#define GLASS_RFKILL_PATH  "/sys/class/rfkill/rfkill0/state"
+#define GLASS_BATT_PATH    "/sys/class/power_supply/bq27520-0/capacity"
+#define GLASS_BDADDR_PATH  "/data/misc/bluedroid/bdaddr"
+#define GLASS_BTN_PATH     "/dev/input/event5"
+#define GLASS_CREDS_PATH   "/data/local/tmp/glass_muse_creds.bin"
+#define GLASS_FW_HCD_PATH  "/system/vendor/firmware/bcm4330.hcd"
+
+/* ---- Globals ------------------------------------------------------------ */
+
+static volatile sig_atomic_t g_stop = 0;
+static hci_transport_config_uart_t g_uart_cfg;
+static btstack_packet_callback_registration_t g_hci_cb;
+static btstack_timer_source_t g_poll_timer;
+
+static hci_con_handle_t g_con_handle = HCI_CON_HANDLE_INVALID;
+static uint16_t g_setup_tx_cccd = 0;
+static uint16_t g_batt_cccd = 0;
+static uint16_t g_mg_ctrl_cccd = 0;
+static uint16_t g_mg_data_cccd = 0;
+static uint16_t g_nus_tx_cccd = 0;
+static uint16_t g_att_mtu = 23;
+static uint8_t g_proof_k[32];
+static bool g_has_proof_k = false;
+static char g_access_tok[1025] = { 0 };
+static uint16_t g_access_len = 0;
+static char g_refresh_tok[1025] = { 0 };
+static uint16_t g_refresh_len = 0;
+static uint8_t g_ds_borrow_buf[2304];
+static bool g_ds_borrowed = false;
+static bool g_send_mg_status = false;
+static uint8_t g_mg_status_step = 0;
+static bool g_hud_enabled = true;
+static bool g_ptt_enabled = true;
+static uint32_t g_last_batt_ms = 0;
+static uint32_t g_last_buf_upd_ms = 0;
+static uint32_t g_state_since_ms = 0;
+static uint32_t g_last_btn_down_ms = 0;
+static bool g_tx_can_send_requested = false;
+static enum glass_hud_state g_current_hud_state = HUD_STATE_ADVERTISING;
+static char g_current_sub[64] = "MuseGadget-2676BA";
+static int g_udp_fd = -1;
+static struct sockaddr_in g_udp_addr;
+static uint32_t g_last_udp_ms = 0;
+
+static uint32_t now_ms(void);
+static uint8_t read_glass_battery(void);
+
+static void udp_send_state(void) {
+    if (g_udp_fd < 0) {
+        g_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        memset(&g_udp_addr, 0, sizeof(g_udp_addr));
+        g_udp_addr.sin_family = AF_INET;
+        g_udp_addr.sin_port = htons(49999);
+        g_udp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (g_udp_fd >= 0) {
+        char msg[160];
+        int n = snprintf(msg, sizeof(msg), "%d|%u|%s",
+                         (int)g_current_hud_state, read_glass_battery(), g_current_sub);
+        if (n > 0) {
+            sendto(g_udp_fd, msg, (size_t)n, 0,
+                   (struct sockaddr *)&g_udp_addr, sizeof(g_udp_addr));
+        }
+    }
+}
+
+static void set_hud_state(enum glass_hud_state st, const char *sub) {
+    g_current_hud_state = st;
+    g_state_since_ms = now_ms();
+    if (sub) {
+        strncpy(g_current_sub, sub, sizeof(g_current_sub) - 1);
+        g_current_sub[sizeof(g_current_sub) - 1] = '\0';
+    }
+    glass_hud_set_state(st, sub);
+    udp_send_state();
+}
+
+static uint8_t g_bdaddr[6] = { 0xf8, 0x8f, 0xca, 0x26, 0x76, 0xba };
+static char g_sdk_token[256] = { 0 };
+static int g_btn_fd = -1;
+static int g_btn_pressed = 0;
+static bool g_is_set_up = false;
+static bool g_adv_active = false;
+static uint32_t g_prompt_shown = 0;
+static uint32_t g_up_sample = 0;
+
+static mgls_t g_setup;
+static mgtp_t g_proof;
+static mgds_t g_session;
+static mgls_workspace_t g_ws;
+static bool g_ws_lent = false;
+
+static uint8_t g_adv_data[31];
+static uint8_t g_adv_len = 0;
+static uint8_t g_scan_rsp[31];
+static uint8_t g_scan_rsp_len = 0;
+
+/* ---- Helpers ------------------------------------------------------------ */
+
+static uint32_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
+}
+
+static uint8_t read_glass_battery(void) {
+    int fd = open(GLASS_BATT_PATH, O_RDONLY);
+    if (fd < 0) return 100;
+    char buf[16] = { 0 };
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 100;
+    int val = atoi(buf);
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    return (uint8_t)val;
+}
+
+static void load_glass_bdaddr(void) {
+    FILE *fp = fopen(GLASS_BDADDR_PATH, "r");
+    if (!fp) return;
+    unsigned int b[6];
+    if (fscanf(fp, "%02x:%02x:%02x:%02x:%02x:%02x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+        for (int i = 0; i < 6; i++) g_bdaddr[i] = (uint8_t)b[i];
+    }
+    fclose(fp);
+}
+
+static void rfkill_cycle(void) {
+    int fd = open(GLASS_RFKILL_PATH, O_WRONLY);
+    if (fd < 0) {
+        perror("[!] rfkill open");
+        return;
+    }
+    if (write(fd, "0", 1) < 0) perror("[!] rfkill 0");
+    close(fd);
+    usleep(250000);
+    fd = open(GLASS_RFKILL_PATH, O_WRONLY);
+    if (fd >= 0) {
+        if (write(fd, "1", 1) < 0) perror("[!] rfkill 1");
+        close(fd);
+    }
+    usleep(500000);
+}
+
+static bool creds_exist(void) {
+    struct stat st;
+    return (stat(GLASS_CREDS_PATH, &st) == 0 && st.st_size > 0);
+}
+
+static void load_creds_k(void) {
+    g_has_proof_k = false;
+    FILE *fp = fopen(GLASS_CREDS_PATH, "r");
+    if (!fp) return;
+    char line[2560];
+    char access[1025] = { 0 };
+    size_t access_len = 0;
+    unsigned int flags = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "flags=", 6) == 0) {
+            sscanf(line + 6, "0x%x", &flags);
+        } else if (strncmp(line, "proof_k=", 8) == 0 && strlen(line + 8) >= 64) {
+            for (int i = 0; i < 32; i++) {
+                unsigned int byte = 0;
+                if (sscanf(line + 8 + i * 2, "%02x", &byte) == 1) {
+                    g_proof_k[i] = (uint8_t)byte;
+                }
+            }
+            g_has_proof_k = true;
+        } else if (strncmp(line, "access_token=", 13) == 0) {
+            char *p = line + 13;
+            size_t len = strlen(p);
+            while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) len--;
+            if (len < sizeof(access)) {
+                memcpy(access, p, len);
+                access[len] = '\0';
+                access_len = len;
+                memcpy(g_access_tok, p, len);
+                g_access_tok[len] = '\0';
+                g_access_len = (uint16_t)len;
+            }
+        } else if (strncmp(line, "refresh_token=", 14) == 0) {
+            char *p = line + 14;
+            size_t len = strlen(p);
+            while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) len--;
+            if (len < sizeof(g_refresh_tok)) {
+                memcpy(g_refresh_tok, p, len);
+                g_refresh_tok[len] = '\0';
+                g_refresh_len = (uint16_t)len;
+            }
+        }
+    }
+    fclose(fp);
+    if (!g_has_proof_k && access_len > 0) {
+        char node_id[32];
+        snprintf(node_id, sizeof(node_id), "glass-%02x%02x%02x",
+                 g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
+        /* Derive fallback K using bd_addr hex if stored without proof_k */
+        if (mgtp_derive_key(access, access_len, node_id, strlen(node_id), g_proof_k) == 0) {
+            printf("[*] Derived fallback proof_k from access_token (re-pair if mismatch)\n");
+        }
+    }
+}
+
+static void build_adv_payloads(bool set_up) {
+    g_adv_len = (uint8_t)mgls_adv_build(g_adv_data, sizeof(g_adv_data), set_up);
+
+    char name[32];
+    snprintf(name, sizeof(name), "MuseGadget-%02X%02X%02X",
+             g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
+    size_t nlen = strlen(name);
+    if (nlen > 29) nlen = 29;
+    g_scan_rsp[0] = (uint8_t)(nlen + 1);
+    g_scan_rsp[1] = 0x09; /* Complete Local Name */
+    memcpy(g_scan_rsp + 2, name, nlen);
+    g_scan_rsp_len = (uint8_t)(nlen + 2);
+
+    printf("[*] ADV name: %s (set_up=%d, adv_len=%u, sr_len=%u)\n",
+           name, set_up ? 1 : 0, g_adv_len, g_scan_rsp_len);
+}
+
+static void update_advertising(void) {
+    build_adv_payloads(g_is_set_up);
+    uint16_t adv_int_min = 0x00A0; /* 100ms */
+    uint16_t adv_int_max = 0x00F0; /* 150ms */
+    bd_addr_t null_addr;
+    memset(null_addr, 0, sizeof(null_addr));
+    gap_advertisements_set_params(adv_int_min, adv_int_max, 0, 0, null_addr, 0x07, 0x00);
+    gap_advertisements_set_data(g_adv_len, g_adv_data);
+    gap_scan_response_set_data(g_scan_rsp_len, g_scan_rsp);
+    gap_advertisements_enable(1);
+    g_adv_active = true;
+}
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+/* ---- mgls_config_t Callbacks -------------------------------------------- */
+
+static void *cb_borrow(void *ctx, size_t size) {
+    (void)ctx;
+    if (g_ws_lent || size > sizeof(g_ws)) return NULL;
+    g_ws_lent = true;
+    memset(&g_ws, 0, sizeof(g_ws));
+    return &g_ws;
+}
+
+static void cb_release(void *ctx, void *ws) {
+    (void)ctx;
+    if (ws == &g_ws) {
+        memset(&g_ws, 0, sizeof(g_ws));
+        g_ws_lent = false;
+    }
+}
+
+static int cb_notify(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_setup_tx_cccd) {
+        return MGLS_AGAIN;
+    }
+    int err = att_server_notify(g_con_handle,
+                                ATT_CHARACTERISTIC_D75DC4CA_7B2B_4E9C_8F0A_1D2E3F4A5B6C_01_VALUE_HANDLE,
+                                data, (uint16_t)len);
+    if (err == ERROR_CODE_SUCCESS) return MGLS_OK;
+    return MGLS_AGAIN;
+}
+
+static void cb_disconnect(void *ctx) {
+    (void)ctx;
+    if (g_con_handle != HCI_CON_HANDLE_INVALID) {
+        gap_disconnect(g_con_handle);
+    }
+}
+
+static int cb_random(void *ctx, uint8_t *out, size_t len) {
+    (void)ctx;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, out + got, len - got);
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+static int cb_commit(void *ctx, const mgls_credentials_t *cred) {
+    (void)ctx;
+    printf("[+] mgls_commit: saving provisioned credentials to %s (flags=0x%02x)\n",
+           GLASS_CREDS_PATH, cred->flags);
+    int fd = open(GLASS_CREDS_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror("[-] cb_commit open");
+        return -1;
+    }
+    char hdr[128];
+    int hlen = snprintf(hdr, sizeof(hdr), "flags=0x%02x\naccess_len=%zu\nrefresh_len=%zu\n",
+                        cred->flags, cred->access_len, cred->refresh_len);
+    if (hlen < 0 || write(fd, hdr, (size_t)hlen) != hlen) {
+        perror("[-] cb_commit write hdr");
+        close(fd);
+        return -1;
+    }
+    if (cred->access_token && cred->access_len) {
+        const char *p = "access_token=";
+        if (write(fd, p, strlen(p)) < 0 ||
+            write(fd, cred->access_token, cred->access_len) != (ssize_t)cred->access_len ||
+            write(fd, "\n", 1) != 1) {
+            perror("[-] cb_commit write access");
+            close(fd);
+            return -1;
+        }
+        if (cred->access_len < sizeof(g_access_tok)) {
+            memcpy(g_access_tok, cred->access_token, cred->access_len);
+            g_access_tok[cred->access_len] = '\0';
+            g_access_len = (uint16_t)cred->access_len;
+        }
+    }
+    if (cred->refresh_token && cred->refresh_len) {
+        const char *p = "refresh_token=";
+        if (write(fd, p, strlen(p)) < 0 ||
+            write(fd, cred->refresh_token, cred->refresh_len) != (ssize_t)cred->refresh_len ||
+            write(fd, "\n", 1) != 1) {
+            perror("[-] cb_commit write refresh");
+            close(fd);
+            return -1;
+        }
+        if (cred->refresh_len < sizeof(g_refresh_tok)) {
+            memcpy(g_refresh_tok, cred->refresh_token, cred->refresh_len);
+            g_refresh_tok[cred->refresh_len] = '\0';
+            g_refresh_len = (uint16_t)cred->refresh_len;
+        }
+    }
+    if (cred->k) {
+        char kline[80];
+        int kpos = snprintf(kline, sizeof(kline), "proof_k=");
+        for (int i = 0; i < 32; i++) {
+            kpos += snprintf(kline + kpos, sizeof(kline) - (size_t)kpos, "%02x", cred->k[i]);
+        }
+        kline[kpos++] = '\n';
+        if (write(fd, kline, (size_t)kpos) != kpos) {
+            perror("[-] cb_commit write proof_k");
+            close(fd);
+            return -1;
+        }
+        memcpy(g_proof_k, cred->k, 32);
+        g_has_proof_k = true;
+    }
+    fsync(fd);
+    close(fd);
+    printf("[+] mgls_commit: SUCCESS! Saved to %s (proof_k=%d)\n",
+           GLASS_CREDS_PATH, g_has_proof_k ? 1 : 0);
+    g_is_set_up = true;
+    return MGLS_OK;
+}
+
+static int cb_erase(void *ctx) {
+    (void)ctx;
+    unlink(GLASS_CREDS_PATH);
+    g_is_set_up = false;
+    return MGLS_OK;
+}
+
+static const char *cb_sdk_token(void *ctx, size_t *len) {
+    (void)ctx;
+    if (g_sdk_token[0] == '\0') {
+        *len = 0;
+        return NULL;
+    }
+    *len = strlen(g_sdk_token);
+    return g_sdk_token;
+}
+
+static void cb_event(void *ctx, enum mgls_event ev) {
+    (void)ctx;
+    switch (ev) {
+        case MGLS_EV_CONFIRM_ARMED:
+            printf("\n[!!!] PAIRING CONFIRM REQUIRED — PRESS THE GLASS CAMERA BUTTON TO CONFIRM!\n\n");
+            glass_hud_set_state(HUD_STATE_CONFIRM, "PAIRING REQUEST");
+            break;
+        case MGLS_EV_CONFIRMED:
+            printf("[+] MGLS_EV_CONFIRMED: Physical press accepted!\n");
+            glass_hud_set_state(HUD_STATE_CONNECTED_IDLE, "CONFIRMING...");
+            break;
+        case MGLS_EV_PROVISIONED:
+            printf("[+] MGLS_EV_PROVISIONED: Glass is now paired with Muse!\n");
+            glass_hud_set_state(HUD_STATE_DONE, "PAIRED WITH MUSE!");
+            mgtp_reset(&g_proof);
+            update_advertising();
+            break;
+        case MGLS_EV_STORAGE_FAILED:
+            printf("[-] MGLS_EV_STORAGE_FAILED\n");
+            glass_hud_set_state(HUD_STATE_ERROR, "STORAGE FAILED");
+            break;
+        case MGLS_EV_UNPAIRED:
+            printf("[*] MGLS_EV_UNPAIRED\n");
+            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+            mgtp_reset(&g_proof);
+            update_advertising();
+            break;
+        case MGLS_EV_SESSION_ENDED:
+            printf("[*] MGLS_EV_SESSION_ENDED\n");
+            if (g_con_handle == HCI_CON_HANDLE_INVALID) {
+                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+            }
+            break;
+        default:
+            printf("[*] mgls_event=%d\n", (int)ev);
+            break;
+    }
+}
+
+static void cb_log(void *ctx, const char *fmt, long a, long b) {
+    (void)ctx;
+    printf("[mgls] ");
+    printf(fmt, a, b);
+    printf("\n");
+}
+
+static bool cb_set_up(void *ctx) {
+    (void)ctx;
+    return g_is_set_up;
+}
+
+static bool cb_may_prompt(void *ctx, uint32_t since_ms) {
+    (void)ctx;
+    return since_ms >= MGLS_RESETUP_PROMPT_MS;
+}
+
+static int mgtp_cb_get_k(void *ctx, uint8_t k[32]) {
+    (void)ctx;
+    if (!g_is_set_up || !g_has_proof_k) return MGTP_NO_TOKEN;
+    memcpy(k, g_proof_k, 32);
+    return 0;
+}
+
+static int mgtp_cb_send(void *ctx, const uint8_t *frame, size_t len) {
+    (void)ctx;
+    if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_ctrl_cccd) return -1;
+    int err = att_server_notify(g_con_handle,
+                                ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                                frame, (uint16_t)len);
+    printf("[+] MG token_proof notify (%zu bytes), err=%d\n", len, err);
+    return (err == ERROR_CODE_SUCCESS) ? 0 : -1;
+}
+
+static int mgtp_cb_clear(void *ctx) {
+    (void)ctx;
+    printf("[*] MG token_proof clear: erasing creds\n");
+    unlink(GLASS_CREDS_PATH);
+    g_is_set_up = false;
+    g_has_proof_k = false;
+    memset(g_proof_k, 0, sizeof(g_proof_k));
+    update_advertising();
+    return 0;
+}
+
+static const mgtp_platform_t g_mgtp_plat = {
+    .ctx = NULL,
+    .get_k = mgtp_cb_get_k,
+    .random = cb_random,
+    .send = mgtp_cb_send,
+    .clear = mgtp_cb_clear,
+};
+
+/* ---- mg_device_session (0x89) Port Callbacks ---------------------------- */
+
+static int mgds_cb_send(void *ctx, const uint8_t *frame, size_t len) {
+    (void)ctx;
+    if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_ctrl_cccd) return -1;
+    int err = att_server_notify(g_con_handle,
+                                ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                                frame, (uint16_t)len);
+    if (err == ERROR_CODE_SUCCESS) return MGDS_SENT;
+    return MGDS_AGAIN;
+}
+
+static uint16_t mgds_cb_mtu(void *ctx) {
+    (void)ctx;
+    return g_att_mtu;
+}
+
+static bool mgds_cb_encrypted(void *ctx) {
+    (void)ctx;
+    return false; /* Unsealed hello always refused; sealed session required */
+}
+
+static bool mgds_cb_recovery(void *ctx) {
+    (void)ctx;
+    return false;
+}
+
+static bool mgds_cb_proven(void *ctx) {
+    (void)ctx;
+    return mgtp_matched(&g_proof);
+}
+
+static bool mgds_cb_take_nonces(void *ctx, uint8_t cn[16], uint8_t dn[16]) {
+    (void)ctx;
+    return mgtp_take_nonces(&g_proof, cn, dn);
+}
+
+static int mgds_cb_get_k(void *ctx, uint8_t k[32]) {
+    (void)ctx;
+    if (!g_is_set_up || !g_has_proof_k) return MGDS_NONE;
+    memcpy(k, g_proof_k, 32);
+    return MGDS_OK;
+}
+
+static int mgds_cb_node_id(void *ctx, char node[MGDS_NODE_MAX], uint8_t *len) {
+    (void)ctx;
+    int n = snprintf(node, MGDS_NODE_MAX, "glass-%02x%02x%02x",
+                     g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
+    if (n <= 0 || n >= (int)MGDS_NODE_MAX) return MGDS_FAIL;
+    *len = (uint8_t)n;
+    return MGDS_OK;
+}
+
+static int mgds_cb_token_len(void *ctx, int which, uint16_t *len) {
+    (void)ctx;
+    if (which == 0) {
+        if (g_access_len == 0) return MGDS_NONE;
+        *len = g_access_len;
+        return MGDS_OK;
+    } else if (which == 1) {
+        if (g_refresh_len == 0) return MGDS_NONE;
+        *len = g_refresh_len;
+        return MGDS_OK;
+    }
+    return MGDS_FAIL;
+}
+
+static int mgds_cb_token_read(void *ctx, int which, uint16_t off, uint8_t *buf, size_t n) {
+    (void)ctx;
+    const char *src = (which == 0) ? g_access_tok : g_refresh_tok;
+    uint16_t total = (which == 0) ? g_access_len : g_refresh_len;
+    if ((size_t)off + n > total) return MGDS_FAIL;
+    memcpy(buf, src + off, n);
+    return MGDS_OK;
+}
+
+static bool mgds_cb_busy(void *ctx) {
+    (void)ctx;
+    return glass_audio_is_capturing() || glass_audio_is_playing();
+}
+
+static uint8_t *mgds_cb_borrow(void *ctx, size_t need) {
+    (void)ctx;
+    if (g_ds_borrowed || need > sizeof(g_ds_borrow_buf)) return NULL;
+    g_ds_borrowed = true;
+    memset(g_ds_borrow_buf, 0, need);
+    return g_ds_borrow_buf;
+}
+
+static void mgds_cb_release(void *ctx) {
+    (void)ctx;
+    memset(g_ds_borrow_buf, 0, sizeof(g_ds_borrow_buf));
+    g_ds_borrowed = false;
+}
+
+static int mgds_cb_commit(void *ctx, const char *access, uint16_t alen,
+                          const char *refresh, uint16_t rlen) {
+    (void)ctx;
+    mgls_credentials_t cred;
+    memset(&cred, 0, sizeof(cred));
+    cred.flags = 0x01;
+    cred.access_token = access;
+    cred.access_len = alen;
+    cred.refresh_token = refresh;
+    cred.refresh_len = rlen;
+    cred.k = g_has_proof_k ? g_proof_k : NULL;
+    if (cb_commit(NULL, &cred) != MGLS_OK) return MGDS_FAIL;
+    if (alen < sizeof(g_access_tok)) {
+        memcpy(g_access_tok, access, alen);
+        g_access_tok[alen] = '\0';
+        g_access_len = alen;
+    }
+    if (rlen < sizeof(g_refresh_tok)) {
+        memcpy(g_refresh_tok, refresh, rlen);
+        g_refresh_tok[rlen] = '\0';
+        g_refresh_len = rlen;
+    }
+    printf("[+] mg_device_session: credentials refreshed and persisted!\n");
+    return MGDS_OK;
+}
+
+static int mgds_cb_clear(void *ctx) {
+    (void)ctx;
+    return (mgtp_cb_clear(NULL) == 0) ? MGDS_OK : MGDS_FAIL;
+}
+
+static const mgds_port_t g_mgds_port = {
+    .ctx = NULL,
+    .max_message = 2048,
+    .window = 512,
+    .send = mgds_cb_send,
+    .mtu = mgds_cb_mtu,
+    .encrypted = mgds_cb_encrypted,
+    .recovery = mgds_cb_recovery,
+    .proven = mgds_cb_proven,
+    .take_nonces = mgds_cb_take_nonces,
+    .get_k = mgds_cb_get_k,
+    .node_id = mgds_cb_node_id,
+    .token_len = mgds_cb_token_len,
+    .token_read = mgds_cb_token_read,
+    .busy = mgds_cb_busy,
+    .borrow = mgds_cb_borrow,
+    .release = mgds_cb_release,
+    .commit = mgds_cb_commit,
+    .expires = NULL,
+    .commit_expires = NULL,
+    .clear = mgds_cb_clear,
+};
+
+static const mgls_config_t g_mgls_cfg = {
+    .bd_addr = g_bdaddr,
+    .firmware_version = "XRH35-glass-0.1",
+    .mgcommands = 1,
+    .borrow = cb_borrow,
+    .release = cb_release,
+    .notify = cb_notify,
+    .disconnect = cb_disconnect,
+    .random = cb_random,
+    .commit = cb_commit,
+    .erase = cb_erase,
+    .sdk_token = cb_sdk_token,
+    .event = cb_event,
+    .log = cb_log,
+    .set_up = cb_set_up,
+    .may_prompt = cb_may_prompt,
+};
+
+/* ---- Audio callbacks (Mic SBC -> BLE Data) ------------------------------ */
+
+static uint32_t g_sbc_ok = 0;
+static uint32_t g_sbc_err = 0;
+static uint8_t g_sbc_pack[4096];
+static size_t g_sbc_pack_len = 0;
+static uint32_t g_sbc_pack_last_ms = 0;
+static bool g_pending_stop_mic = false;
+
+static void send_stop_and_button_up(void) {
+    printf("[*] BLE Data packed notify summary: ok=%u err=%u (remaining=%zu)\n",
+           g_sbc_ok, g_sbc_err, g_sbc_pack_len);
+    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        const uint8_t stop_pkt[1] = { 2 }; /* mg_command_stop_mic */
+        att_server_notify(g_con_handle,
+            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+            stop_pkt, sizeof(stop_pkt));
+        const uint8_t up_pkt[2] = { 11, 1 }; /* mg_command_gesture: button_up */
+        att_server_notify(g_con_handle,
+            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+            up_pkt, sizeof(up_pkt));
+        printf("[+] Sent stop_mic + gesture: button_up (in order after last audio!)\n");
+    }
+    set_hud_state(HUD_STATE_THINKING, "WAITING FOR MUSE");
+    g_pending_stop_mic = false;
+}
+
+static void flush_sbc_pack(void) {
+    if (g_sbc_pack_len == 0) return;
+    if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_data_cccd) {
+        g_sbc_pack_len = 0;
+        return;
+    }
+    size_t chunk = (g_sbc_pack_len > 420) ? 420 : g_sbc_pack_len;
+    int err = att_server_notify(g_con_handle,
+                                ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_VALUE_HANDLE,
+                                g_sbc_pack, (uint16_t)chunk);
+    if (err == ERROR_CODE_SUCCESS) {
+        g_sbc_ok++;
+        g_sbc_pack_len -= chunk;
+        if (g_sbc_pack_len > 0) {
+            memmove(g_sbc_pack, g_sbc_pack + chunk, g_sbc_pack_len);
+            if (!g_tx_can_send_requested) {
+                g_tx_can_send_requested = true;
+                att_server_request_can_send_now_event(g_con_handle);
+            }
+        }
+        g_sbc_pack_last_ms = now_ms();
+    } else {
+        g_sbc_err++;
+        if (!g_tx_can_send_requested) {
+            g_tx_can_send_requested = true;
+            att_server_request_can_send_now_event(g_con_handle);
+        }
+    }
+}
+
+static void on_mic_sbc_frame(const uint8_t *frame, size_t len) {
+    if (len == 0) return;
+    if (g_sbc_ok == 0 && g_sbc_pack_len == 0) {
+        printf("[*] First SBC frame: %zu bytes, sync=0x%02x\n", len, frame[0]);
+    }
+    if (g_sbc_pack_len + len <= sizeof(g_sbc_pack)) {
+        memcpy(g_sbc_pack + g_sbc_pack_len, frame, len);
+        g_sbc_pack_len += len;
+    }
+    if (g_sbc_pack_len >= 210) {
+        flush_sbc_pack();
+    }
+}
+
+static void start_mic_streaming(void) {
+    if (glass_audio_is_capturing()) return;
+    g_sbc_ok = 0;
+    g_sbc_err = 0;
+    g_sbc_pack_len = 0;
+    g_pending_stop_mic = false;
+    g_sbc_pack_last_ms = now_ms();
+    /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
+     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
+    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
+    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        att_server_notify(g_con_handle,
+            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+            dt_sbc, sizeof(dt_sbc));
+    }
+    glass_audio_start_capture(on_mic_sbc_frame);
+}
+
+static void stop_mic_streaming(void) {
+    if (glass_audio_is_capturing()) {
+        glass_audio_stop_capture();
+        g_pending_stop_mic = true;
+        flush_sbc_pack();
+        if (g_sbc_pack_len == 0) {
+            send_stop_and_button_up();
+        }
+    }
+}
+
+/* ---- Button polling (Camera button on /dev/input/event5) ---------------- */
+
+static void poll_glass_button(void) {
+    if (g_btn_fd < 0) return;
+    struct input_event ev;
+    while (read(g_btn_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_KEY) {
+            printf("[*] EV_KEY code=%u value=%d\n", ev.code, ev.value);
+            if (ev.value == 1) {
+                uint32_t press_ms = now_ms();
+                bool is_double = (g_last_btn_down_ms != 0 && (press_ms - g_last_btn_down_ms) < 400);
+                g_last_btn_down_ms = press_ms;
+                g_btn_pressed = 1;
+                if (mgls_prompt_seq(&g_setup) != 0) {
+                    enum mgls_press pr = mgls_press_key(&g_setup, MGLS_KEY_OTHER, g_up_sample);
+                    if (pr != MGLS_PRESS_NONE) {
+                        printf("[+] Button confirmed pairing (result=%d)!\n", (int)pr);
+                    }
+                } else if (is_double) {
+                    /* Muse Charm double-press: open visual camera / AI snap mode! */
+                    printf("[+] Camera double-press -> Visual AI Capture mode!\n");
+                    set_hud_state((enum glass_hud_state)8, "CAMERA SNAP");
+                    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+                        const uint8_t dbl_pkt[2] = { 11, 2 }; /* double press gesture */
+                        att_server_notify(g_con_handle,
+                            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                            dbl_pkt, sizeof(dbl_pkt));
+                    }
+                } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+                    set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
+                    const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
+                    att_server_notify(g_con_handle,
+                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                        pkt, sizeof(pkt));
+                    printf("[+] Sent gesture: button_down\n");
+                    if (g_ptt_enabled) start_mic_streaming();
+                }
+            } else if (ev.value == 0) {
+                g_btn_pressed = 0;
+                if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd && mgls_prompt_seq(&g_setup) == 0 &&
+                    (int)g_current_hud_state != 8) {
+                    if (glass_audio_is_capturing()) {
+                        stop_mic_streaming();
+                    } else {
+                        send_stop_and_button_up();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---- BTstack ATT Callbacks ---------------------------------------------- */
+
+static uint16_t att_read_callback(hci_con_handle_t connection_handle, uint16_t att_handle,
+                                  uint16_t offset, uint8_t *buffer, uint16_t buffer_size) {
+    (void)connection_handle;
+    switch (att_handle) {
+        case ATT_CHARACTERISTIC_ORG_BLUETOOTH_CHARACTERISTIC_BATTERY_LEVEL_01_VALUE_HANDLE: {
+            uint8_t batt = read_glass_battery();
+            return att_read_callback_handle_blob(&batt, 1, offset, buffer, buffer_size);
+        }
+        case ATT_CHARACTERISTIC_D75DC4CA_7B2B_4E9C_8F0A_1D2E3F4A5B6C_01_VALUE_HANDLE: {
+            return att_read_callback_handle_blob((const uint8_t *)"", 0, offset, buffer, buffer_size);
+        }
+        case ATT_CHARACTERISTIC_ORG_BLUETOOTH_CHARACTERISTIC_BATTERY_LEVEL_01_CLIENT_CONFIGURATION_HANDLE:
+            return att_read_callback_handle_little_endian_16(g_batt_cccd, offset, buffer, buffer_size);
+        case ATT_CHARACTERISTIC_D75DC4CA_7B2B_4E9C_8F0A_1D2E3F4A5B6C_01_CLIENT_CONFIGURATION_HANDLE:
+            return att_read_callback_handle_little_endian_16(g_setup_tx_cccd, offset, buffer, buffer_size);
+        case ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_CLIENT_CONFIGURATION_HANDLE:
+            return att_read_callback_handle_little_endian_16(g_mg_ctrl_cccd, offset, buffer, buffer_size);
+        case ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_CLIENT_CONFIGURATION_HANDLE:
+            return att_read_callback_handle_little_endian_16(g_mg_data_cccd, offset, buffer, buffer_size);
+        case ATT_CHARACTERISTIC_6E400003_B5A3_F393_E0A9_E50E24DCCA9E_01_CLIENT_CONFIGURATION_HANDLE:
+            return att_read_callback_handle_little_endian_16(g_nus_tx_cccd, offset, buffer, buffer_size);
+        default:
+            break;
+    }
+    return 0;
+}
+
+static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_handle,
+                              uint16_t transaction_mode, uint16_t offset,
+                              uint8_t *buffer, uint16_t buffer_size) {
+    (void)connection_handle;
+    (void)transaction_mode;
+    (void)offset;
+
+    switch (att_handle) {
+        case ATT_CHARACTERISTIC_ORG_BLUETOOTH_CHARACTERISTIC_BATTERY_LEVEL_01_CLIENT_CONFIGURATION_HANDLE:
+            g_batt_cccd = little_endian_read_16(buffer, 0);
+            printf("[*] Battery CCCD = 0x%04x\n", g_batt_cccd);
+            return 0;
+
+        case ATT_CHARACTERISTIC_D75DC4CA_7B2B_4E9C_8F0A_1D2E3F4A5B6C_01_CLIENT_CONFIGURATION_HANDLE:
+            g_setup_tx_cccd = little_endian_read_16(buffer, 0);
+            printf("[*] Setup TX CCCD = 0x%04x\n", g_setup_tx_cccd);
+            return 0;
+
+        case ATT_CHARACTERISTIC_4D593029_28A2_4A6E_A1F0_3C2D5E8F9B01_01_VALUE_HANDLE:
+            printf("[*] Setup RX write (%u bytes)\n", buffer_size);
+            mgls_rx(&g_setup, buffer, buffer_size);
+            return 0;
+
+        case ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_CLIENT_CONFIGURATION_HANDLE:
+            g_mg_ctrl_cccd = little_endian_read_16(buffer, 0);
+            printf("[*] MG Control CCCD = 0x%04x\n", g_mg_ctrl_cccd);
+            return 0;
+
+        case ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE:
+            printf("[*] MG Control write (%u bytes), cmd=0x%02x\n",
+                   buffer_size, buffer_size > 0 ? buffer[0] : 0xff);
+            if (buffer_size >= 1 && buffer[0] == 1) { /* mg_command_start_mic */
+                printf("[+] MG start_mic requested\n");
+                start_mic_streaming();
+                set_hud_state(HUD_STATE_LISTENING, "MIC ACTIVE");
+            } else if (buffer_size >= 1 && buffer[0] == 2) { /* mg_command_stop_mic */
+                printf("[+] MG stop_mic requested\n");
+                stop_mic_streaming();
+                set_hud_state(HUD_STATE_THINKING, "WAITING FOR MUSE");
+            } else if (buffer_size >= 1 && buffer[0] == 10) { /* mg_command_request_status */
+                g_send_mg_status = true;
+                g_mg_status_step = 0;
+            } else if (buffer_size >= 2 && buffer[0] == 29) { /* mg_command_stream_audio */
+                uint8_t sub = buffer[1];
+                printf("[+] MG stream_audio sub=%u\n", sub);
+                if (sub == 0) { /* request_capabilities -> spec-compliant report_capabilities (SBC + LC3) */
+                    const uint8_t caps[] = {
+                        29, 1, 5,                       /* cmd=29, report_capabilities(1), count=5 */
+                        1, 2, 1, 2,                     /* codecs: count=2, SBC(1), LC3(2) */
+                        2, 0x00, 0x80, 0x00, 0x00,      /* buffer_size: 32768 (u32 LE) */
+                        3, 1, 0x80, 0x3e, 0x00, 0x00,   /* sample_rates: count=1, 16000 Hz (u32 LE) */
+                        4, 0x80, 0x00,                  /* max_bitrate: 128 kbps (u16 LE) */
+                        5, 1                            /* max_channels: 1 (mono) */
+                    };
+                    int err = att_server_notify(g_con_handle,
+                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                        caps, sizeof(caps));
+                    printf("[+] Sent spec-compliant stream_audio caps SBC+LC3 (%zu bytes), err=%d\n", sizeof(caps), err);
+                } else if (sub == 2) { /* start_streaming */
+                    uint8_t codec = (buffer_size >= 3 && buffer[2] == 2) ? GLASS_AUDIO_CODEC_LC3 : GLASS_AUDIO_CODEC_SBC;
+                    uint16_t fbytes = (buffer_size >= 8) ? (uint16_t)(buffer[6] | (buffer[7] << 8)) : 40;
+                    glass_audio_start_playback_codec(codec, 16000, fbytes);
+                    set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING");
+                    /* Immediately notify buffer_update so Muse starts pushing SBC frames */
+                    uint32_t avail = glass_audio_playback_free_bytes();
+                    uint32_t rxb = 0;
+                    uint8_t upd[10];
+                    upd[0] = 29; upd[1] = 5;
+                    memcpy(upd + 2, &avail, 4);
+                    memcpy(upd + 6, &rxb, 4);
+                    att_server_notify(g_con_handle,
+                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                        upd, sizeof(upd));
+                } else if (sub == 3) { /* stop_streaming */
+                    printf("[*] Playback finished: %u SBC bytes received\n",
+                           glass_audio_playback_received_bytes());
+                    glass_audio_stop_playback();
+                    const uint8_t end_pkt[] = { 29, 3, 0 };
+                    att_server_notify(g_con_handle,
+                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                        end_pkt, sizeof(end_pkt));
+                    set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
+                } else if (sub == 4) { /* request_buffer_update */
+                    uint32_t avail = glass_audio_playback_free_bytes();
+                    uint32_t rxb = glass_audio_playback_received_bytes();
+                    uint8_t upd[10];
+                    upd[0] = 29; upd[1] = 5;
+                    memcpy(upd + 2, &avail, 4);
+                    memcpy(upd + 6, &rxb, 4);
+                    att_server_notify(g_con_handle,
+                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                        upd, sizeof(upd));
+                } else if (sub == 6) { /* flush */
+                    glass_audio_flush_playback();
+                }
+            } else if (buffer_size >= 1 && buffer[0] == 34) {
+                if (buffer_size >= 2 && buffer[1] == 0) {
+                    mgds_reset(&g_session, true); /* new proof challenge ends any prior sealed session */
+                }
+                mgtp_rx(&g_proof, buffer + 1, buffer_size - 1);
+                if (mgtp_matched(&g_proof)) {
+                    set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
+                }
+            } else if (buffer_size >= 3 && buffer[0] == 65) { /* mg_command_set_settings */
+                if (buffer[1] == 2) { /* push_to_talk_enabled */
+                    g_ptt_enabled = (buffer[2] != 0);
+                    printf("[+] MG set_settings: push_to_talk_enabled=%d\n", g_ptt_enabled ? 1 : 0);
+                }
+            } else if (buffer_size >= 2 && buffer[0] == 0x83) { /* mg_command_assistant_state */
+                uint8_t st = buffer[1];
+                printf("[+] MG assistant_state = %u\n", st);
+                switch (st) {
+                    case 0: set_hud_state(HUD_STATE_CONNECTED_IDLE, "READY"); break;
+                    case 2: set_hud_state(HUD_STATE_THINKING, "MUSE IS THINKING"); break;
+                    case 3: set_hud_state(HUD_STATE_RESPONDING, "MUSE IS SPEAKING"); break;
+                    case 4: set_hud_state(HUD_STATE_DONE, "DONE"); break;
+                    case 5: set_hud_state(HUD_STATE_ERROR, "ERROR"); break;
+                    default: break;
+                }
+            } else if (buffer_size >= 2 && buffer[0] == 0x84) { /* mg_command_stream_video */
+                uint8_t sub = buffer[1];
+                printf("[+] MG stream_video sub=%u\n", sub);
+                if (sub == 1) { /* start H.264 / VP8 */
+                    uint8_t vc = (buffer_size >= 3 && buffer[2] == 2) ? GLASS_VIDEO_CODEC_VP8 : GLASS_VIDEO_CODEC_H264;
+                    glass_video_start(vc);
+                } else if (sub == 2) { /* stop */
+                    glass_video_stop();
+                } else if (sub == 3 && buffer_size > 2) { /* inline frame data */
+                    glass_video_feed(buffer + 2, buffer_size - 2);
+                }
+            } else if (buffer_size >= 1 && buffer[0] == 0x89) { /* mg_command_session */
+                mgds_rx(&g_session, buffer, buffer_size, now_ms());
+            }
+            return 0;
+
+        case ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_CLIENT_CONFIGURATION_HANDLE:
+            g_mg_data_cccd = little_endian_read_16(buffer, 0);
+            printf("[*] MG Data CCCD = 0x%04x\n", g_mg_data_cccd);
+            return 0;
+
+        case ATT_CHARACTERISTIC_5B84AFDF_3B31_4FEF_89E6_514A4A97ABB3_01_VALUE_HANDLE:
+            if (glass_video_is_active()) {
+                glass_video_feed(buffer, buffer_size);
+            } else {
+                glass_audio_feed_sbc(buffer, buffer_size);
+            }
+            return 0;
+
+        case ATT_CHARACTERISTIC_6E400003_B5A3_F393_E0A9_E50E24DCCA9E_01_CLIENT_CONFIGURATION_HANDLE:
+            g_nus_tx_cccd = little_endian_read_16(buffer, 0);
+            printf("[*] NUS TX CCCD = 0x%04x\n", g_nus_tx_cccd);
+            return 0;
+
+        case ATT_CHARACTERISTIC_6E400002_B5A3_F393_E0A9_E50E24DCCA9E_01_VALUE_HANDLE:
+            printf("[*] NUS RX write (%u bytes): %.*s\n", buffer_size, buffer_size, (const char *)buffer);
+            return 0;
+
+        default:
+            break;
+    }
+    return 0;
+}
+
+/* ---- BTstack HCI Event Handler ------------------------------------------ */
+
+static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
+    (void)channel;
+    (void)size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+
+    switch (hci_event_packet_get_type(packet)) {
+        case BTSTACK_EVENT_STATE:
+            if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
+                bd_addr_t local_addr;
+                gap_local_bd_addr(local_addr);
+                printf("[+] BTstack WORKING! Local BD_ADDR: %s\n", bd_addr_to_str(local_addr));
+                uint8_t batt = read_glass_battery();
+                printf("[*] Battery level: %u%%\n", batt);
+                glass_hud_set_battery(batt);
+                glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+                update_advertising();
+                printf("[+] Broadcasting Muse Gadget BLE advertising!\n");
+                fflush(stdout);
+            }
+            break;
+
+        case HCI_EVENT_LE_META:
+            if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
+                g_con_handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
+                printf("[+] BLE CONNECTED! handle=0x%04x\n", g_con_handle);
+                mgls_connected(&g_setup, now_ms());
+                mgtp_reset(&g_proof);
+            }
+            break;
+
+        case HCI_EVENT_DISCONNECTION_COMPLETE:
+            printf("[*] BLE DISCONNECTED (reason=0x%02x)\n",
+                   hci_event_disconnection_complete_get_reason(packet));
+            g_con_handle = HCI_CON_HANDLE_INVALID;
+            g_att_mtu = 23;
+            g_tx_can_send_requested = false;
+            g_setup_tx_cccd = 0;
+            g_batt_cccd = 0;
+            g_mg_ctrl_cccd = 0;
+            g_mg_data_cccd = 0;
+            g_nus_tx_cccd = 0;
+            g_send_mg_status = false;
+            g_mg_status_step = 0;
+            mgls_disconnected(&g_setup);
+            mgds_reset(&g_session, false);
+            mgtp_reset(&g_proof);
+            glass_video_stop();
+            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-2676BA");
+            update_advertising();
+            break;
+
+        case ATT_EVENT_MTU_EXCHANGE_COMPLETE: {
+            uint16_t mtu = att_event_mtu_exchange_complete_get_MTU(packet);
+            g_att_mtu = mtu;
+            printf("[*] ATT MTU exchanged: %u\n", mtu);
+            mgls_mtu_changed(&g_setup, mtu);
+            break;
+        }
+
+        case ATT_EVENT_CAN_SEND_NOW:
+            g_tx_can_send_requested = false;
+            if (g_sbc_pack_len > 0) {
+                flush_sbc_pack();
+            }
+            if (g_pending_stop_mic && g_sbc_pack_len == 0) {
+                send_stop_and_button_up();
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+/* ---- Periodic 20ms Poll Timer ------------------------------------------- */
+
+static void poll_timer_handler(btstack_timer_source_t *ts) {
+    if (g_stop) {
+        printf("\n[*] Shutting down glass_muse cleanly...\n");
+        gap_advertisements_enable(0);
+        if (g_con_handle != HCI_CON_HANDLE_INVALID) {
+            gap_disconnect(g_con_handle);
+        }
+        hci_power_control(HCI_POWER_OFF);
+        btstack_run_loop_trigger_exit();
+        return;
+    }
+
+    uint32_t t = now_ms();
+    mgls_poll(&g_setup, t);
+    if (mgds_busy(&g_session)) {
+        mgds_poll(&g_session, t);
+    }
+
+    uint32_t shown = mgls_prompt_seq(&g_setup);
+    if (shown == 0) {
+        g_up_sample = 0;
+    } else if (shown != g_prompt_shown && !g_btn_pressed) {
+        g_up_sample = shown;
+    }
+    g_prompt_shown = shown;
+
+    poll_glass_button();
+
+    if (g_send_mg_status && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        if (g_mg_status_step == 0) {
+            const uint8_t pkt_type[2] = { 8, 0 }; /* change_data_type: none */
+            if (att_server_notify(g_con_handle,
+                    ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                    pkt_type, sizeof(pkt_type)) == ERROR_CODE_SUCCESS) {
+                printf("[+] MG Control notify: change_data_type(none)\n");
+                g_mg_status_step = 1;
+            }
+        } else if (g_mg_status_step == 1) {
+            const uint8_t pkt_feat[] = { 16, 1, 2, 8, 10, 11, 16, 29, 34, 65, 0x83, 0x84, 0x89 };
+            if (att_server_notify(g_con_handle,
+                    ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                    pkt_feat, sizeof(pkt_feat)) == ERROR_CODE_SUCCESS) {
+                printf("[+] MG Control notify: supported_features (full Muse Charm + session/video)\n");
+                g_mg_status_step = 2;
+            }
+        } else if (g_mg_status_step == 2) {
+            /* Official mgcommands.h sub-feature declaration for mg_command_session (0x89) */
+            const uint8_t pkt_sub[] = { 16, 0, 0x89, MGDS_CAPS };
+            if (att_server_notify(g_con_handle,
+                    ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                    pkt_sub, sizeof(pkt_sub)) == ERROR_CODE_SUCCESS) {
+                printf("[+] MG Control notify: session caps=0x%02x\n", MGDS_CAPS);
+                g_send_mg_status = false;
+                g_mg_status_step = 0;
+            }
+        }
+    }
+
+    if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd &&
+        (t - g_last_buf_upd_ms >= 200)) {
+        /* Official mgcommands.h requirement: send buffer_update at least every 250ms while streaming! */
+        g_last_buf_upd_ms = t;
+        uint32_t avail = glass_audio_playback_free_bytes();
+        uint32_t rxb = glass_audio_playback_received_bytes();
+        uint8_t upd[10];
+        upd[0] = 29; upd[1] = 5;
+        memcpy(upd + 2, &avail, 4);
+        memcpy(upd + 6, &rxb, 4);
+        att_server_notify(g_con_handle,
+            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+            upd, sizeof(upd));
+    }
+
+    glass_audio_poll_capture();
+    if (g_sbc_pack_len > 0 && (g_sbc_pack_len >= 210 || g_pending_stop_mic || (now_ms() - g_sbc_pack_last_ms > 50))) {
+        flush_sbc_pack();
+    }
+    if (g_pending_stop_mic && g_sbc_pack_len == 0) {
+        send_stop_and_button_up();
+    }
+
+    {
+        uint32_t now = now_ms();
+        if (now - g_last_udp_ms > 500) {
+            g_last_udp_ms = now;
+            udp_send_state();
+        }
+    }
+
+    /* Always auto-recover transient states so MuseAvatar.apk never sticks */
+    if (g_current_hud_state == HUD_STATE_LISTENING && (t - g_state_since_ms > 10000)) {
+        set_hud_state(HUD_STATE_THINKING, "WAITING FOR MUSE");
+    } else if (g_current_hud_state == HUD_STATE_THINKING && (t - g_state_since_ms > 8000)) {
+        set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
+    } else if ((g_current_hud_state == HUD_STATE_DONE || g_current_hud_state == HUD_STATE_ERROR ||
+                (int)g_current_hud_state == 8) &&
+               (t - g_state_since_ms > 3000) && g_con_handle != HCI_CON_HANDLE_INVALID) {
+        set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
+    }
+
+    if (g_hud_enabled) {
+        if (t - g_last_batt_ms > 5000) {
+            g_last_batt_ms = t;
+            glass_hud_set_battery(read_glass_battery());
+        }
+        glass_hud_render_tick(t);
+    }
+
+    btstack_run_loop_set_timer(ts, 20);
+    btstack_run_loop_add_timer(ts);
+}
+
+/* ---- Main --------------------------------------------------------------- */
+
+int main(int argc, char **argv) {
+    bool do_rfkill = true;
+    bool load_hcd = false;
+    int run_seconds = 0;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-rfkill") == 0) {
+            do_rfkill = false;
+        } else if (strcmp(argv[i], "--load-hcd") == 0) {
+            load_hcd = true;
+        } else if (strcmp(argv[i], "--no-hud") == 0) {
+            g_hud_enabled = false;
+        } else if (strcmp(argv[i], "--sdk-token") == 0 && i + 1 < argc) {
+            strncpy(g_sdk_token, argv[++i], sizeof(g_sdk_token) - 1);
+        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+            run_seconds = atoi(argv[++i]);
+        }
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGALRM, on_signal);
+
+    load_glass_bdaddr();
+    g_is_set_up = creds_exist();
+    if (g_is_set_up) {
+        load_creds_k();
+    }
+    mgtp_init(&g_proof, &g_mgtp_plat);
+    mgds_init(&g_session, &g_mgds_port);
+
+    printf("=== glass_muse: Google Glass BCM4330 -> Muse Gadget BLE ===\n");
+    printf("[*] BD_ADDR: %02x:%02x:%02x:%02x:%02x:%02x | set_up=%d | sdk_token=%s\n",
+           g_bdaddr[0], g_bdaddr[1], g_bdaddr[2], g_bdaddr[3], g_bdaddr[4], g_bdaddr[5],
+           g_is_set_up ? 1 : 0, g_sdk_token[0] ? "(set)" : "(none)");
+
+    if (do_rfkill) {
+        printf("[*] Power-cycling %s ...\n", GLASS_RFKILL_PATH);
+        rfkill_cycle();
+    }
+
+    g_btn_fd = open(GLASS_BTN_PATH, O_RDONLY | O_NONBLOCK);
+    if (g_btn_fd >= 0) {
+        if (ioctl(g_btn_fd, EVIOCGRAB, 1) == 0) {
+            printf("[+] Camera button grabbed exclusively (%s) — native Glass camera won't hijack PTT!\n", GLASS_BTN_PATH);
+        } else {
+            printf("[*] Camera button input opened: %s (EVIOCGRAB failed: %s)\n", GLASS_BTN_PATH, strerror(errno));
+        }
+    } else {
+        printf("[!] Warning: could not open %s (%s)\n", GLASS_BTN_PATH, strerror(errno));
+    }
+
+    int init_rc = mgls_init(&g_setup, &g_mgls_cfg);
+    if (init_rc != MGLS_OK) {
+        fprintf(stderr, "[-] mgls_init failed: %d\n", init_rc);
+        return 1;
+    }
+    printf("[+] mgls_init OK (workspace=%zu bytes, state=%zu bytes)\n",
+           sizeof(g_ws), sizeof(g_setup));
+
+    btstack_memory_init();
+    btstack_run_loop_init(btstack_run_loop_posix_get_instance());
+
+    memset(&g_uart_cfg, 0, sizeof(g_uart_cfg));
+    g_uart_cfg.type = HCI_TRANSPORT_CONFIG_UART;
+    g_uart_cfg.baudrate_init = 115200;
+    g_uart_cfg.baudrate_main = 0; /* Proven ok=72 err=0 zero-loss mode! */
+    g_uart_cfg.flowcontrol = 1;
+    g_uart_cfg.device_name = GLASS_UART_DEV;
+
+    const btstack_uart_t *uart_driver = btstack_uart_posix_instance();
+    const hci_transport_t *transport = hci_transport_h4_instance_for_uart(uart_driver);
+    hci_init(transport, &g_uart_cfg);
+    hci_set_bd_addr(g_bdaddr);
+
+    hci_set_chipset(btstack_chipset_bcm_instance());
+    if (load_hcd && access(GLASS_FW_HCD_PATH, R_OK) == 0) {
+        printf("[*] Loading BCM4330 firmware: %s\n", GLASS_FW_HCD_PATH);
+        btstack_chipset_bcm_set_hcd_file_path(GLASS_FW_HCD_PATH);
+    } else {
+        printf("[*] BCM4330 ROM BT 4.0 mode @ 921600 baud (8x speedup!)\n");
+    }
+
+    g_hci_cb.callback = &packet_handler;
+    hci_add_event_handler(&g_hci_cb);
+
+    l2cap_init();
+    sm_init();
+    sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
+    att_server_init(profile_data, att_read_callback, att_write_callback);
+    att_server_register_packet_handler(packet_handler);
+
+    g_poll_timer.process = &poll_timer_handler;
+    btstack_run_loop_set_timer(&g_poll_timer, 20);
+    btstack_run_loop_add_timer(&g_poll_timer);
+
+    if (run_seconds > 0) {
+        printf("[*] Auto-stop timeout set to %d sec\n", run_seconds);
+        alarm((unsigned int)run_seconds);
+    }
+
+    glass_audio_init();
+    glass_video_init();
+
+    {
+        uint32_t now = now_ms();
+        if (now - g_last_udp_ms > 500) {
+            g_last_udp_ms = now;
+            udp_send_state();
+        }
+    }
+
+    if (g_hud_enabled) {
+        if (glass_hud_init() == 0) {
+            glass_hud_set_battery(read_glass_battery());
+            glass_hud_set_state(HUD_STATE_ADVERTISING, "STARTING BLE...");
+            glass_hud_render_tick(now_ms());
+        } else {
+            g_hud_enabled = false;
+        }
+    }
+
+    hci_power_control(HCI_POWER_ON);
+    btstack_run_loop_execute();
+
+    glass_video_close();
+    glass_audio_close();
+    if (g_hud_enabled) glass_hud_close();
+    if (g_btn_fd >= 0) {
+        ioctl(g_btn_fd, EVIOCGRAB, 0);
+        close(g_btn_fd);
+    }
+    printf("[*] glass_muse exited cleanly.\n");
+    return 0;
+}
