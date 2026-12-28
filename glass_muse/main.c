@@ -953,7 +953,7 @@ static void ctrl_q_flush(void) {
 
 static uint32_t g_sbc_ok = 0;
 static uint32_t g_sbc_err = 0;
-static uint8_t g_sbc_pack[8192];
+static uint8_t g_sbc_pack[16384];
 static size_t g_sbc_pack_len = 0;
 static uint32_t g_sbc_pack_last_ms = 0;
 static bool g_pending_stop_mic = false;
@@ -975,6 +975,8 @@ static void send_stop_and_button_up(void) {
 
 static void flush_sbc_pack(void) {
     if (g_sbc_pack_len == 0) return;
+    /* Wait for CAN_SEND_NOW instead of hammering att_server_notify() into err=87! */
+    if (g_tx_can_send_requested) return;
     /* Guarantee button_down + change_data_type leave BEFORE the first audio chunk! */
     if (g_ctrl_q_count > 0) {
         ctrl_q_flush();
@@ -1034,6 +1036,10 @@ static void on_mic_sbc_frame(const uint8_t *frame, size_t len) {
 
 static void start_mic_streaming(void) {
     if (glass_audio_is_capturing()) return;
+    if (g_pending_stop_mic && g_sbc_pack_len > 0) {
+        /* Finish draining the previous turn cleanly before starting a new one */
+        send_stop_and_button_up();
+    }
     g_sbc_ok = 0;
     g_sbc_err = 0;
     g_sbc_pack_len = 0;
