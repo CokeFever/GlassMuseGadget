@@ -1,8 +1,12 @@
 # GlassHack: Google Glass Explorer Edition -> Standalone Meta Muse Charm
 
-Turn an unmodified **Google Glass Explorer Edition (`glass-1`, XE24 / `XRH35`, Android 4.4.4 / API 19, Linux `3.4.94`)** into a **standalone Meta Muse Charm-equivalent BLE gadget** — no kernel flash, no bootloader unlock, no ESP32 bridge, and no MacBook required at runtime.
+Turn an unmodified **Google Glass Explorer Edition (`glass-1`, XE24 / `XRH35`, Android 4.4.4 / API 19, Linux `3.4.94`)** into a **standalone Meta Muse Charm-equivalent BLE gadget** — no kernel flash, no bootloader unlock, no ESP32 bridge, no Wi-Fi required, and no computer required at runtime.
 
-> **Status**: Both the native BLE daemon (`glass_muse`, static ARMv7 `2.5 MB`) and the Android HUD companion (`MuseAvatar.apk`, `20 KB`) compile cleanly with **all applicable official `muse-gadget-sdk/xplat/` libraries integrated**. Ready for one-shot USB deploy and end-to-end hardware test.
+> **Status (`db1fcb9`)**: Hardware-verified end-to-end on Glass Explorer Edition (`XRH35`):
+> - **LC3 (`mg_data_type_audio_lc3 = 19`) @ `32 kbps` real-time voice playback** (`41.6 kbps` sustained BLE 4.0 throughput = `130%` of real-time!)
+> - **One-Press Talk + automatic silence VAD** (`350 ms` bounce filter, `1.3 s` post-speech auto-stop)
+> - **Automatic cloud avatar sync (`MGDS_DATA=1`)** downloading looping MP4 variants (`idle.mp4` / `working.mp4`) directly over BLE
+> - **3-layer `TextureView` HUD** with symmetric translucent side-wave auras, 30 FPS looping avatar, accelerometer parallax, and standalone boot auto-start
 
 ---
 
@@ -16,8 +20,8 @@ Turn an unmodified **Google Glass Explorer Edition (`glass-1`, XE24 / `XRH35`, A
 | **Root Access** | **Required (`uid=0`, `ro.secure=0`, `ro.debuggable=1`)** | `XRH35` ships rooted over `adb` out of the box — no bootloader unlock or custom kernel flash needed |
 
 Why root is required:
-- Direct exclusive access to **`/dev/ttyO1`** (Broadcom `BCM4330` BT 4.0 H4 UART) to bypass Android 4.4's lack of BLE Peripheral/GATT server support
-- Kernel-level **`EVIOCGRAB`** on **`/dev/input/event5`** so the native camera app does not hijack Push-to-Talk long-press
+- Direct exclusive access to **`/dev/ttyO1`** (Broadcom `BCM4330` BT 4.0 H4 UART @ `921600` baud) to bypass Android 4.4's lack of BLE Peripheral/GATT server support
+- Kernel-level **`EVIOCGRAB`** on **`/dev/input/event5`** so the native camera app does not hijack voice input
 - Direct ALSA mic capture on **`/dev/snd/pcmC0D2c`**
 - Optional boot auto-start hook at **`/system/etc/install-recovery.sh`** (remounts `/system` rw once)
 
@@ -31,32 +35,41 @@ Why root is required:
 +-----------------------------------------------------------------------+
 | Google Glass Explorer Edition (XRH35, OMAP4430 + BCM4330 + TWL6040)   |
 |                                                                       |
-|  /dev/ttyO1 (BT 4.0 H4 UART) <---> glass_muse (root native daemon)    |
+|  /dev/ttyO1 (BT 4.0 H4 UART @ 921600) <---> glass_muse (root daemon)  |
 |    - BTstack GATT Server + SM ("MuseGadget-XXXXXX")                   |
+|    - Dynamic BLE conn params:                                         |
+|        * Active audio: 7.5-15 ms interval, latency=0 (auto-maintained)|
+|        * Idle:         30-50 ms interval, latency=4 (power saving)    |
 |    - xplat/mg_link_setup      (P-256 ECDH, HKDF, AES-256-GCM, Proof) |
-|    - xplat/mg_device_session  (0x89 sealed credentials refresh/clear) |
-|    - xplat/libsbc             (default 16 kHz mono SBC enc/dec)       |
-|    - xplat/lc3fx              (fixed-point 16 kHz 10 ms LC3 enc/dec)  |
+|    - xplat/mg_device_session  (0x89, MGDS_DATA=1 cloud avatar sync)  |
+|    - xplat/lc3fx              (preferred: 16 kHz 10 ms 40B @ 32 kbps) |
+|    - xplat/libsbc             (fallback playback + mic TX bitpool=14) |
 |    - xplat/tinyh264           (0x84 H.264 baseline video decoder)     |
 |    - xplat/libvpx_vp8         (0x84 VP8 video decoder)                |
-|    - /dev/input/event5        (EVIOCGRAB Camera btn: Hold=PTT,        |
-|                                Double-Press=Visual AI Snap)           |
-|    - /dev/snd/pcmC0D2c        (16 kHz mono MEMS mic -> SBC/LC3)       |
+|    - Reliable ordered ctrl_q FIFO + 200 ms throttled buffer_update    |
+|    - /dev/input/event5        (EVIOCGRAB Camera btn: One-Press Talk   |
+|                                + 1.3s VAD, Double-Press=Visual Snap)  |
+|    - /dev/snd/pcmC0D2c        (16 kHz mono MEMS mic -> SBC 36B)       |
 |                                                                       |
 |      |-- UDP 127.0.0.1:49999 (state|batt|sub / RELOAD) ------------+  |
-|      |-- UDP 127.0.0.1:49998 (16 kHz PCM from libsbc/lc3fx) -------+  |
+|      |-- UDP 127.0.0.1:49998 (40 ms batched 16 kHz PCM) -----------+  |
 |      |-- UDP 127.0.0.1:49997 (RGB565 frames from h264/vp8) --------+  |
 |                                                                    v  |
-|  MuseAvatar.apk (com.glasshack.muse/.AvatarActivity, std View)        |
-|    - 48 kHz native AudioTrack (3x upsample, 280 ms jitter buffer,     |
-|      real-time RMS lip-sync, zero omapfb conflict)                    |
-|    - Accelerometer spring physics (tilt/nod/move parallax)            |
+|  MuseAvatar.apk (com.glasshack.muse/.AvatarActivity, hw-accelerated)  |
+|    - 3-layer FrameLayout:                                             |
+|        1. Back:   WaveView (symmetric left/right translucent auras)   |
+|        2. Middle: TextureView (30 FPS looping idle/working MP4)       |
+|        3. Top:    Transparent AvatarView (1.5x state label, batt %,   |
+|                   volume bar, lip-sync & accelerometer parallax)      |
+|    - 48 kHz zero-GC AudioTrack (1.2 s pre-buffer, 192 KB buffer,      |
+|      4.0x soft-knee limiter, API 19 pause()+flush() reset)            |
 |    - Temple touchpad: swipe fwd/back = volume +/-, tap = happy react  |
 |    - Avatar loader priority:                                          |
 |        0. Live H.264/VP8 video stream (UDP 49997)                     |
-|        1. MSPIX01 / MSPIX02 pack (/sdcard/muse_avatar.bin)            |
-|        2. Custom PNG/JPG (/sdcard/muse_avatar.png|.jpg)               |
-|        3. Built-in animated blinking/smiling Muse Charm face          |
+|        1. Synced MP4 variants (/sdcard/muse_idle.mp4, working.mp4)    |
+|        2. MSPIX01 / MSPIX02 pack (/sdcard/muse_avatar.bin)            |
+|        3. Custom PNG/JPG (/sdcard/muse_avatar.png|.jpg)               |
+|        4. Built-in animated blinking/smiling Muse Charm face          |
 +-----------------------------------------------------------------------+
 ```
 
@@ -66,10 +79,10 @@ Why root is required:
 
 | Library | Status | Role in GlassHack |
 | --- | --- | --- |
-| `xplat/mg_link_setup` | Integrated & Hardware Verified | P-256 ECDH, HKDF-SHA256, AES-256-GCM, `provision_v2`, `mg_token_proof (34)` |
-| `xplat/libsbc` | Integrated & Hardware Verified | Clear female Muse voice playback & 16 kHz mono mic encoding (`bitpool=14`, `36 B/frame`) |
-| `xplat/mg_device_session` | Integrated (Built) | `mg_command_session (0x89)` sealed credential refresh, `credentials_saved`, sealed forget/clear |
-| `xplat/lc3fx` | Integrated (Built) | Fixed-point LC3 codec (`16 kHz`, `10 ms`, `40 B/frame @ 32 kbps`), advertised alongside SBC |
+| `xplat/mg_link_setup` | Hardware Verified | P-256 ECDH, HKDF-SHA256, AES-256-GCM, `provision_v2`, `mg_token_proof (34)` |
+| `xplat/lc3fx` | Hardware Verified | Fixed-point LC3 (`mg_data_type_audio_lc3 = 19`, `16 kHz / 10 ms / 40 B @ 32 kbps`) — **real-time & stutter-free over BLE 4.0!** |
+| `xplat/libsbc` | Hardware Verified | Mic TX encoding (`bitpool=14`, `36 B/frame`, packed `468 B`) + playback fallback |
+| `xplat/mg_device_session` | Hardware Verified (`MGDS_DATA=1`) | `mg_command_session (0x89)` sealed credentials + automatic cloud avatar MP4 sync over BLE |
 | `xplat/tinyh264` | Integrated (Built) | `mg_command_stream_video (0x84)` H.264 constrained baseline decoder -> UDP `49997` |
 | `xplat/libvpx_vp8` | Integrated (Built) | `mg_command_stream_video (0x84)` VP8 decoder -> UDP `49997` |
 | `xplat/ble_commands` | Skipped (N/A) | Not needed (custom BTstack GATT server handles commands directly) |
@@ -82,17 +95,35 @@ Why root is required:
 | Muse Charm Feature | Glass Implementation | Status |
 | --- | --- | --- |
 | Standalone BLE pairing w/ Official Muse App | `MuseGadget-XXXXXX` (`XRH35`), `mg_link_setup` + `mg_token_proof` | Hardware Verified |
-| Clear AI voice playback | `xplat/libsbc` + `48 kHz` Android `AudioTrack` (bone conduction) | Hardware Verified |
-| Push-to-Talk voice input | Hold Camera button (`EVIOCGRAB` on `/dev/input/event5`) | Verified TX (`ok=72 err=0`), ready to retest w/ `libsbc` |
-| Double-press Camera button (Visual AI Snap) | `< 400 ms` double-press -> viewfinder ring + gesture `{11, 2}` | Implemented & Built |
+| Clear real-time AI voice playback | `xplat/lc3fx` (`32 kbps`) + `48 kHz` zero-GC `AudioTrack` (`41.6 kbps` link!) | Hardware Verified |
+| One-Press Talk + automatic silence VAD | Single Camera tap -> auto-stop after `1.3 s` silence (`5 s` no-speech / `12 s` max) | Hardware Verified |
+| Automatic cloud avatar sync over BLE | `MGDS_DATA=1` `GET /api/gadget/identity` -> `muse_idle.mp4` & `muse_working.mp4` | Hardware Verified |
+| Animated avatar HUD | `TextureView` 30 FPS looping MP4 + side-edge translucent waves | Hardware Verified |
 | Volume control | Right temple touchpad swipe forward/back + HUD bar | Hardware Verified |
-| Tap reaction ("AI Tamagotchi") | Touchpad tap -> 850 ms happy bounce & `ACTION_TAP` (`MSPIX02`) | Implemented & Built |
-| Move/tilt physics reaction | `Sensor.TYPE_ACCELEROMETER` smooth spring parallax & tilt | Implemented & Built |
-| Standard Muse avatar & animations | Breathing glow, bob, blink, listening wave, thinking dots, lip-sync | Hardware Verified (built-in) |
-| Custom Pixel Avatar (`MSPIX01`/`MSPIX02`) | `PixelAvatarPack.java` (all 10 actions + fallbacks) + auto hot-reload | Implemented & Built |
-| Live video/avatar stream from phone | `glass_video.c` (`tinyh264` + `libvpx_vp8`) -> UDP `49997` | Implemented & Built |
-| Sealed session credential refresh | `xplat/mg_device_session` (`0x89`) + `ATT_EVENT_CAN_SEND_NOW` flow ctrl | Implemented & Built |
+| Double-press Camera button (Visual AI Snap) | `< 400 ms` double-press -> viewfinder ring + gesture `{11, 2}` | Built |
+| Tap reaction ("AI Tamagotchi") | Touchpad tap -> `850 ms` happy bounce & `ACTION_TAP` | Built |
+| Move/tilt physics reaction | `Sensor.TYPE_ACCELEROMETER` smooth spring parallax & tilt | Built |
+| Always-on wake word (VOX) | Intentionally skipped to protect Glass's `~570 mAh` battery | Skipped by Design |
 | Fingerprint sensor | N/A (hardware not present on Glass) | Not Applicable |
+
+---
+
+## Key Lessons Learned (BLE 4.0 + Android 4.4 / API 19)
+
+1. **`mg_data_type_audio_lc3` is `19` (`0x13`), NOT `2` (`ADPCM`)**: Advertising `2` in `stream_audio report_capabilities` caused the Muse App to silently fall back to `60 kbps` SBC (`7500 B/s`), starving Glass's BLE 4.0 BCM4330 link (`~39–42 kbps` real-world). Switching to `19` unlocked native **`32 kbps` LC3 (`4000 B/s`)** — delivering `130%` of real-time (`41.6 kbps` measured).
+2. **Android forces BLE links into power-saving `latency=5` (`180 ms` effective wake!)**: Even after accepting `15 ms, latency=0` on connect, Android silently pushed `interval=30ms, latency=5`. Dynamically requesting `7.5–15 ms, latency=0` on `mic_start` and `playback_start` (and re-requesting inside `HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE` while streaming) fixes it, then relaxing to `30–50 ms, latency=4` when idle saves battery.
+3. **Match official `200 ms` `buffer_update` cadence**: Sending `buffer_update` notifications on every `480 B` write flooded the half-duplex BLE 4.0 radio and disrupted downlink audio. Throttling to `200 ms` with a `64 KB` advertised window kept throughput smooth.
+4. **Protocol quirks from `muse-gadget-sdk`**:
+   - `mg_command_sub_feature` is **`0xFE`**, not `0x00`.
+   - `mg_link_setup` derives `node_id` as **`"gadget-%02x%02x%02x"`** (HKDF breaks if changed to `"glass-..."`).
+   - `MG_SESSION_MIN_MESSAGE` is **`4096`** (`2048` is rejected).
+   - `stream_audio sub=2` is a TLV list (`param 1 = codec`, `2 = sample_rate`, `3 = bitrate`, `4 = channels`, `5 = frame_size`).
+5. **Android 4.4 / API 19 & Linux `3.4.94` quirks**:
+   - `VideoView` uses a `SurfaceView` punched behind normal Views; use **`TextureView`** with `android:hardwareAccelerated="true"` for true View-layer stacking.
+   - `AudioTrack` reuse must call `pause(); flush();` (not `stop(); flush();`) on OMAP4 API 19.
+   - Pre-allocate `DatagramPacket` and `outBuf` (zero-GC loop) and batch decoded PCM to `40 ms` chunks (`640` samples) to avoid Dalvik GC pauses.
+   - NDK 28 `rename()` invokes `SYS_renameat2` (`ENOSYS` on Linux `3.4.94`); always use `open/write/fsync/close`.
+   - Always use the **same clock source** (`CLOCK_MONOTONIC`) for elapsed/VAD timing to prevent `uint32_t` wraparound.
 
 ---
 
@@ -105,7 +136,7 @@ git clone --depth 1 https://github.com/facebookincubator/muse-gadget-sdk.git
 
 Required host tools:
 - Android NDK `28.2.13676358` (`armv7a-linux-androideabi21-clang`)
-- Android SDK `build-tools/35.0.0`, `platforms/android-34/android.jar`, `platform-tools/adb`
+- Android SDK `build-tools/36.0.0` (or `35.0.0`), `platforms/android-34+`, `platform-tools/adb`
 - JDK (`javac`, `keytool`)
 
 ---
@@ -115,23 +146,23 @@ Required host tools:
 ### 1. Native BLE + Audio + Video Daemon (`glass_muse`)
 ```bash
 make -C glass_muse -j4
-# Output: glass_muse/glass_muse (~2.5 MB static ARMv7)
+# Output: glass_muse/glass_muse (~2.6 MB static ARMv7)
 ```
 
 ### 2. Android Companion HUD (`MuseAvatar.apk`)
 ```bash
 cd MuseAvatar
 SDK="$HOME/Library/Android/sdk"
-BT="$SDK/build-tools/35.0.0"
-AJAR="$SDK/platforms/android-34/android.jar"
-rm -rf build && mkdir -p build/classes build/dex build/gen
-"$BT/aapt2" link -o build/base.apk -I "$AJAR" --manifest AndroidManifest.xml --java build/gen --min-sdk-version 19 --target-sdk-version 19
-javac --release 8 -cp "$AJAR" -d build/classes src/com/glasshack/muse/*.java
-"$BT/d8" --min-api 19 --lib "$AJAR" --output build/dex $(find build/classes -name '*.class')
-cp build/base.apk build/unsigned.apk
-cd build/dex && zip -q ../unsigned.apk classes.dex && cd ../..
+BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+PLAT=$(ls -d "$SDK/platforms/"* | sort -V | tail -n 1)/android.jar
+rm -rf build/classes build/dex build/unsigned.apk build/aligned.apk
+mkdir -p build/classes build/dex
+javac -source 8 -target 8 -bootclasspath "$PLAT" -d build/classes src/com/glasshack/muse/*.java
+"$BT/d8" --lib "$PLAT" --min-api 19 --output build/dex $(find build/classes -name '*.class')
+"$BT/aapt" package -f -M AndroidManifest.xml -I "$PLAT" -F build/unsigned.apk
+cd build/dex && "$BT/aapt" add ../unsigned.apk classes.dex && cd ../..
 "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
-"$BT/apksigner" sign --v1-signing-enabled true --v2-signing-enabled false --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out MuseAvatar.apk build/aligned.apk
+"$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out MuseAvatar.apk build/aligned.apk
 ```
 
 ---
@@ -141,7 +172,7 @@ cd build/dex && zip -q ../unsigned.apk classes.dex && cd ../..
 ### 1. Apply for Your Own SDK Token
 Each user **must** generate their own personal SDK token (`mgst_...`):
 1. Sign in at **https://gadgets.muse.ai/settings/sdk-tokens** and create an SDK token.
-2. Keep it private — it is tied to your account. **Never commit it to Git or share it.** (Every user should generate their own.)
+2. Keep it private — it is tied to your account. **Never commit it to Git or share it.**
 
 ### 2. Push Binaries & Install HUD
 ```bash
@@ -168,18 +199,17 @@ When `/data/local/tmp/glass_muse_creds.bin` does not exist yet (`set_up=0`):
 3. Once paired, credentials and `proof_k` are saved to `/data/local/tmp/glass_muse_creds.bin`. You will **not** need `--sdk-token` again on future boots. Press `Ctrl+C` to stop the initial pairing run.
 
 ### 4. Enable Auto-Start on Boot (Standalone Mode)
-After first-time pairing succeeds, install the reversible `init.rc` boot hook (`/system/etc/install-recovery.sh`) so Glass launches `MuseAvatar` and `glass_muse` automatically on every boot without a computer:
 ```bash
 "$ADB" shell "sh /data/local/tmp/install_autostart.sh"
 
 # Start immediately detached (no USB/terminal required)
-"$ADB" shell "(/data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 </dev/null &)"
+"$ADB" shell "nohup /data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 </dev/null &"
 ```
 
 Useful maintenance commands:
 ```bash
 # Check live logs
-"$ADB" shell "cat /data/local/tmp/glass_muse.log"
+"$ADB" shell "tail -n 40 /data/local/tmp/glass_muse.log"
 
 # Re-pair from scratch (clears saved credentials)
 "$ADB" shell "rm -f /data/local/tmp/glass_muse_creds.bin"
@@ -189,22 +219,3 @@ Useful maintenance commands:
 ```
 
 > **Security note**: `/data/local/tmp/glass_muse_creds.bin` stores your paired session tokens and `proof_k` directly on device. It is excluded from Git — never commit or share raw `mgst_...` SDK tokens.
-
----
-
-## Syncing a Custom Avatar
-
-`MuseAvatar.apk` auto-detects file updates every 3 seconds (or immediately when receiving UDP `"RELOAD"` on port `49999`):
-
-1. **Official Pixel Avatar Pack (`MSPIX01` / `MSPIX02`, per `protocols/PIXEL_AVATAR.md`)**:
-   ```bash
-   python -m avatar_pixel compile-actions --output muse_avatar.bin \
-     --action idle=idle.gif --action listening=listen.gif --action speaking=speak.gif
-   "$ADB" push muse_avatar.bin /sdcard/muse_avatar.bin
-   ```
-2. **Simple Static Image (PNG/JPG)**:
-   ```bash
-   "$ADB" push my_avatar.png /sdcard/muse_avatar.png
-   ```
-
-The top-left HUD badge updates to show `[MSPIX02]`, `[MSPIX01]`, `[CUSTOM IMG]`, or `[BUILT-IN]`.
