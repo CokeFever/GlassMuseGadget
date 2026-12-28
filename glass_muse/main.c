@@ -521,6 +521,8 @@ static int mgds_cb_send(void *ctx, const uint8_t *frame, size_t len) {
     int err = att_server_notify(g_con_handle,
                                 ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                                 frame, (uint16_t)len);
+    printf("[+] mgds_send (%zu B): b0=0x%02x b1=0x%02x err=%d\n",
+           len, len > 0 ? frame[0] : 0, len > 1 ? frame[1] : 0, err);
     if (err == ERROR_CODE_SUCCESS) return MGDS_SENT;
     return MGDS_AGAIN;
 }
@@ -680,6 +682,68 @@ static const mgls_config_t g_mgls_cfg = {
     .may_prompt = cb_may_prompt,
 };
 
+/* ---- Reliable Control Notification FIFO (fixes err=87 dropped packets!) - */
+
+#define CTRL_Q_CAP 16
+#define CTRL_Q_MAX_LEN 32
+
+typedef struct {
+    uint8_t data[CTRL_Q_MAX_LEN];
+    uint16_t len;
+    const char *label;
+} ctrl_q_item_t;
+
+static ctrl_q_item_t g_ctrl_q[CTRL_Q_CAP];
+static int g_ctrl_q_head = 0;
+static int g_ctrl_q_count = 0;
+
+static void ctrl_q_clear(void) {
+    g_ctrl_q_head = 0;
+    g_ctrl_q_count = 0;
+}
+
+static bool ctrl_q_push(const uint8_t *data, uint16_t len, const char *label) {
+    if (len == 0 || len > CTRL_Q_MAX_LEN) return false;
+    if (g_ctrl_q_count >= CTRL_Q_CAP) {
+        printf("[!] ctrl_q FULL, dropping %s\n", label ? label : "pkt");
+        return false;
+    }
+    int idx = (g_ctrl_q_head + g_ctrl_q_count) % CTRL_Q_CAP;
+    memcpy(g_ctrl_q[idx].data, data, len);
+    g_ctrl_q[idx].len = len;
+    g_ctrl_q[idx].label = label;
+    g_ctrl_q_count++;
+    if (g_con_handle != HCI_CON_HANDLE_INVALID && !g_tx_can_send_requested) {
+        g_tx_can_send_requested = true;
+        att_server_request_can_send_now_event(g_con_handle);
+    }
+    return true;
+}
+
+static void ctrl_q_flush(void) {
+    while (g_ctrl_q_count > 0) {
+        if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_ctrl_cccd) {
+            ctrl_q_clear();
+            return;
+        }
+        ctrl_q_item_t *it = &g_ctrl_q[g_ctrl_q_head];
+        int err = att_server_notify(g_con_handle,
+                                    ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                                    it->data, it->len);
+        if (err == ERROR_CODE_SUCCESS) {
+            printf("[+] ctrl_q sent %s (%u B, err=0)\n", it->label ? it->label : "pkt", it->len);
+            g_ctrl_q_head = (g_ctrl_q_head + 1) % CTRL_Q_CAP;
+            g_ctrl_q_count--;
+        } else {
+            if (!g_tx_can_send_requested) {
+                g_tx_can_send_requested = true;
+                att_server_request_can_send_now_event(g_con_handle);
+            }
+            return; /* Keep head item and retry on CAN_SEND_NOW / next poll! */
+        }
+    }
+}
+
 /* ---- Audio callbacks (Mic SBC -> BLE Data) ------------------------------ */
 
 static uint32_t g_sbc_ok = 0;
@@ -694,14 +758,10 @@ static void send_stop_and_button_up(void) {
            g_sbc_ok, g_sbc_err, g_sbc_pack_len);
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
         const uint8_t stop_pkt[1] = { 2 }; /* mg_command_stop_mic */
-        att_server_notify(g_con_handle,
-            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-            stop_pkt, sizeof(stop_pkt));
         const uint8_t up_pkt[2] = { 11, 1 }; /* mg_command_gesture: button_up */
-        att_server_notify(g_con_handle,
-            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-            up_pkt, sizeof(up_pkt));
-        printf("[+] Sent stop_mic + gesture: button_up (in order after last audio!)\n");
+        ctrl_q_push(stop_pkt, sizeof(stop_pkt), "stop_mic");
+        ctrl_q_push(up_pkt, sizeof(up_pkt), "button_up");
+        ctrl_q_flush();
     }
     set_hud_state(HUD_STATE_THINKING, "WAITING FOR MUSE");
     g_pending_stop_mic = false;
@@ -709,6 +769,11 @@ static void send_stop_and_button_up(void) {
 
 static void flush_sbc_pack(void) {
     if (g_sbc_pack_len == 0) return;
+    /* Guarantee button_down + change_data_type leave BEFORE the first audio chunk! */
+    if (g_ctrl_q_count > 0) {
+        ctrl_q_flush();
+        if (g_ctrl_q_count > 0) return;
+    }
     if (g_con_handle == HCI_CON_HANDLE_INVALID || !g_mg_data_cccd) {
         g_sbc_pack_len = 0;
         return;
@@ -762,9 +827,8 @@ static void start_mic_streaming(void) {
      * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
     const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        att_server_notify(g_con_handle,
-            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-            dt_sbc, sizeof(dt_sbc));
+        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC)");
+        ctrl_q_flush();
     }
     glass_audio_start_capture(on_mic_sbc_frame);
 }
@@ -804,17 +868,14 @@ static void poll_glass_button(void) {
                     set_hud_state((enum glass_hud_state)8, "CAMERA SNAP");
                     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
                         const uint8_t dbl_pkt[2] = { 11, 2 }; /* double press gesture */
-                        att_server_notify(g_con_handle,
-                            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                            dbl_pkt, sizeof(dbl_pkt));
+                        ctrl_q_push(dbl_pkt, sizeof(dbl_pkt), "double_press");
+                        ctrl_q_flush();
                     }
                 } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
                     set_hud_state(HUD_STATE_LISTENING, "SPEAK NOW...");
                     const uint8_t pkt[2] = { 11, 0 }; /* mg_command_gesture: button_down */
-                    att_server_notify(g_con_handle,
-                        ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
-                        pkt, sizeof(pkt));
-                    printf("[+] Sent gesture: button_down\n");
+                    ctrl_q_push(pkt, sizeof(pkt), "button_down");
+                    ctrl_q_flush();
                     if (g_ptt_enabled) start_mic_streaming();
                 }
             } else if (ev.value == 0) {
@@ -965,6 +1026,9 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                     set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
                 }
             } else if (buffer_size >= 3 && buffer[0] == 65) { /* mg_command_set_settings */
+                printf("[*] MG set_settings raw (%u B):", buffer_size);
+                for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
+                printf("\n");
                 if (buffer[1] == 2) { /* push_to_talk_enabled */
                     g_ptt_enabled = (buffer[2] != 0);
                     printf("[+] MG set_settings: push_to_talk_enabled=%d\n", g_ptt_enabled ? 1 : 0);
@@ -992,6 +1056,7 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                     glass_video_feed(buffer + 2, buffer_size - 2);
                 }
             } else if (buffer_size >= 1 && buffer[0] == 0x89) { /* mg_command_session */
+                printf("[*] MG session rx (%u B): sub=0x%02x\n", buffer_size, buffer_size > 1 ? buffer[1] : 0xff);
                 mgds_rx(&g_session, buffer, buffer_size, now_ms());
             }
             return 0;
@@ -1072,8 +1137,9 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             mgls_disconnected(&g_setup);
             mgds_reset(&g_session, false);
             mgtp_reset(&g_proof);
+            ctrl_q_clear();
             glass_video_stop();
-            glass_hud_set_state(HUD_STATE_ADVERTISING, "MuseGadget-XXXXXX");
+            set_hud_state(HUD_STATE_ADVERTISING, "WAITING FOR MUSE");
             update_advertising();
             break;
 
@@ -1087,11 +1153,17 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
 
         case ATT_EVENT_CAN_SEND_NOW:
             g_tx_can_send_requested = false;
+            if (g_ctrl_q_count > 0 && g_sbc_pack_len == 0) {
+                ctrl_q_flush();
+            }
             if (g_sbc_pack_len > 0) {
                 flush_sbc_pack();
             }
             if (g_pending_stop_mic && g_sbc_pack_len == 0) {
                 send_stop_and_button_up();
+            }
+            if (g_ctrl_q_count > 0) {
+                ctrl_q_flush();
             }
             break;
 
@@ -1176,11 +1248,17 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     }
 
     glass_audio_poll_capture();
+    if (g_ctrl_q_count > 0 && g_sbc_pack_len == 0) {
+        ctrl_q_flush();
+    }
     if (g_sbc_pack_len > 0 && (g_sbc_pack_len >= 210 || g_pending_stop_mic || (now_ms() - g_sbc_pack_last_ms > 50))) {
         flush_sbc_pack();
     }
     if (g_pending_stop_mic && g_sbc_pack_len == 0) {
         send_stop_and_button_up();
+    }
+    if (g_ctrl_q_count > 0) {
+        ctrl_q_flush();
     }
 
     {
