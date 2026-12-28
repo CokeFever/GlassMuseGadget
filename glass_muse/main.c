@@ -1084,6 +1084,21 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 glass_video_feed(buffer, buffer_size);
             } else {
                 glass_audio_feed_sbc(buffer, buffer_size);
+                /* Immediately send buffer_update so the phone streams back-to-back real-time
+                 * instead of stalling on the 200ms heartbeat (which slowed audio 3.1x!). */
+                if (glass_audio_is_playing() && g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+                    uint32_t avail = glass_audio_playback_free_bytes();
+                    uint32_t rxb = glass_audio_playback_received_bytes();
+                    uint8_t upd[10];
+                    upd[0] = 29; upd[1] = 5;
+                    memcpy(upd + 2, &avail, 4);
+                    memcpy(upd + 6, &rxb, 4);
+                    if (att_server_notify(g_con_handle,
+                            ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
+                            upd, sizeof(upd)) == ERROR_CODE_SUCCESS) {
+                        g_last_buf_upd_ms = now_ms();
+                    }
+                }
             }
             return 0;
 
