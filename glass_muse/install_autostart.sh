@@ -35,7 +35,7 @@ cat > "$HOOK" <<'EOF'
         sleep 1
         am start -n com.glasshack.muse/.AvatarActivity >/dev/null 2>&1 || true
         sleep 1
-        /data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 &
+        /system/xbin/setsid /system/xbin/nohup /data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 </dev/null &
     fi
 ) &
 EOF

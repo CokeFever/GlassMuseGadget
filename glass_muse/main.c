@@ -1149,7 +1149,7 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
             }
         } else if (g_mg_status_step == 2) {
             /* Official mgcommands.h sub-feature declaration for mg_command_session (0x89) */
-            const uint8_t pkt_sub[] = { 16, 0, 0x89, MGDS_CAPS };
+            const uint8_t pkt_sub[] = { 16, 0xFE, 0x89, MGDS_CAPS };
             if (att_server_notify(g_con_handle,
                     ATT_CHARACTERISTIC_732CE4AB_9F36_4F11_9147_0BAC4FCE97C4_01_VALUE_HANDLE,
                     pkt_sub, sizeof(pkt_sub)) == ERROR_CODE_SUCCESS) {
