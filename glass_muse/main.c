@@ -74,6 +74,7 @@ static bool g_send_mg_status = false;
 static uint8_t g_mg_status_step = 0;
 static bool g_hud_enabled = true;
 static bool g_ptt_enabled = true;
+static bool g_power_save = false;
 static uint32_t g_last_batt_ms = 0;
 static uint32_t g_last_buf_upd_ms = 0;
 static uint32_t g_state_since_ms = 0;
@@ -1184,6 +1185,29 @@ static void init_cmd_udp_socket(void) {
     }
 }
 
+static void handle_off_head(void) {
+    if (g_power_save) return;
+    g_power_save = true;
+    printf("[+] Power-save: OFF_HEAD (30s grace elapsed) -> disconnecting BLE & pausing advertising\n");
+    if (glass_audio_is_capturing()) glass_audio_stop_capture();
+    if (glass_audio_is_playing()) glass_audio_stop_playback();
+    gap_advertisements_enable(0);
+    if (g_con_handle != HCI_CON_HANDLE_INVALID) {
+        gap_disconnect(g_con_handle);
+    }
+    set_hud_state(HUD_STATE_ADVERTISING, "POWER SAVE");
+}
+
+static void handle_on_head(void) {
+    if (!g_power_save) return;
+    g_power_save = false;
+    printf("[+] Wake: ON_HEAD -> resuming BLE advertising for auto-reconnect\n");
+    if (g_con_handle == HCI_CON_HANDLE_INVALID) {
+        set_hud_state(HUD_STATE_ADVERTISING, "WAITING FOR MUSE");
+        update_advertising();
+    }
+}
+
 static void poll_touchpad_cmd(void) {
     if (g_cmd_udp_fd < 0) return;
     char buf[64];
@@ -1194,6 +1218,10 @@ static void poll_touchpad_cmd(void) {
             handle_single_tap("Touchpad tap");
         } else if (strncmp(buf, "STOP_PLAY", 9) == 0) {
             handle_stop_playback("Two-finger tap");
+        } else if (strncmp(buf, "OFF_HEAD", 8) == 0) {
+            handle_off_head();
+        } else if (strncmp(buf, "ON_HEAD", 7) == 0) {
+            handle_on_head();
         }
     }
 }
@@ -1533,8 +1561,12 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             mgtp_reset(&g_proof);
             ctrl_q_clear();
             glass_video_stop();
-            set_hud_state(HUD_STATE_ADVERTISING, "WAITING FOR MUSE");
-            update_advertising();
+            if (g_power_save) {
+                set_hud_state(HUD_STATE_ADVERTISING, "POWER SAVE");
+            } else {
+                set_hud_state(HUD_STATE_ADVERTISING, "WAITING FOR MUSE");
+                update_advertising();
+            }
             break;
 
         case ATT_EVENT_MTU_EXCHANGE_COMPLETE: {

@@ -103,6 +103,8 @@ All voice & playback interaction lives on the **right temple touchpad** (communi
 | **Swipe Down** (touchpad) | Exit / close HUD back to Glass home screen |
 | **Camera Button** (top right) | **Native Glass Camera** (short press = take photo, long press = record video). Only temporarily grabbed during first-time pairing (`set_up == 0`), and automatically released once paired. |
 | **Power Button** (inner temple) | Kept for native Glass sleep/wake and reboot |
+| **On-Head / Off-Head Sensor** | Put on Glass -> wakes screen & resumes BLE advertising for auto-reconnect. Take off Glass for **`30 s`** -> stops audio, disconnects BLE, pauses advertising, and releases `WakeLock` to save battery. |
+| **Wink** (default Glass gesture) | Unchanged — still triggers native Glass Camera photo capture |
 
 > Note on security: `glass_muse` enforces **`mgtp_matched(&g_proof)`** before executing any BLE mic, playback, video, settings, or data command (only `status`, `token_proof`, and `0x89 session` handshake are allowed pre-auth).
 

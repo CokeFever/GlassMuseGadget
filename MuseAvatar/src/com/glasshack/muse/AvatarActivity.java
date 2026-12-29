@@ -1,7 +1,10 @@
 package com.glasshack.muse;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -21,6 +24,8 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.view.KeyEvent;
@@ -92,6 +97,40 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     private Thread mAudioThread;
     private Thread mVideoThread;
     private PowerManager.WakeLock mWakeLock;
+    private static final String ACTION_ON_HEAD_STATE =
+        "com.google.android.glass.action.ON_HEAD_STATE_CHANGED";
+    private static final long OFF_HEAD_GRACE_MS = 30000L;
+
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mOffHeadRunnable = new Runnable() {
+        @Override
+        public void run() {
+            mFlushAudio = true;
+            if (mWakeLock != null && mWakeLock.isHeld()) {
+                mWakeLock.release();
+            }
+            sendDaemonCmd("OFF_HEAD");
+        }
+    };
+    private final BroadcastReceiver mOnHeadReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (ACTION_ON_HEAD_STATE.equals(intent.getAction())) {
+                boolean onHead = intent.getBooleanExtra("on_head", true);
+                if (onHead) {
+                    mHandler.removeCallbacks(mOffHeadRunnable);
+                    if (mWakeLock != null && !mWakeLock.isHeld()) {
+                        mWakeLock.acquire();
+                    }
+                    sendDaemonCmd("ON_HEAD");
+                } else {
+                    mHandler.removeCallbacks(mOffHeadRunnable);
+                    mHandler.postDelayed(mOffHeadRunnable, OFF_HEAD_GRACE_MS);
+                }
+            }
+        }
+    };
+
     private AudioManager mAudioMgr;
     private float mTouchStartX = 0f;
     private float mTouchStartY = 0f;
@@ -138,6 +177,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
         }
         syncVolumePct();
         loadCustomAvatar(true);
+        registerReceiver(mOnHeadReceiver, new IntentFilter(ACTION_ON_HEAD_STATE));
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -293,6 +333,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         loadCustomAvatar(true);
+        registerReceiver(mOnHeadReceiver, new IntentFilter(ACTION_ON_HEAD_STATE));
         updateAvatarVideo();
         if (intent != null && intent.getBooleanExtra("play_test_wav", false)) {
             playWavFile("/data/local/tmp/play_decoded.wav");
@@ -428,6 +469,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                         String s = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8").trim();
                         if (s.equals("RELOAD")) {
                             loadCustomAvatar(true);
+        registerReceiver(mOnHeadReceiver, new IntentFilter(ACTION_ON_HEAD_STATE));
                             continue;
                         }
                         String[] parts = s.split("\\|", 3);
@@ -615,19 +657,12 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     }
 
     @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_FOCUS) {
-            return true;
-        }
-        return super.onKeyDown(keyCode, event);
-    }
-
-    @Override
-    public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_FOCUS) {
-            return true;
-        }
-        return super.onKeyUp(keyCode, event);
+    protected void onDestroy() {
+        mHandler.removeCallbacks(mOffHeadRunnable);
+        try {
+            unregisterReceiver(mOnHeadReceiver);
+        } catch (Exception ignored) {}
+        super.onDestroy();
     }
 
     private class AvatarView extends View {
