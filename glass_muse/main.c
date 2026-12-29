@@ -75,6 +75,7 @@ static uint8_t g_mg_status_step = 0;
 static bool g_hud_enabled = true;
 static bool g_ptt_enabled = true;
 static bool g_power_save = false;
+static uint8_t g_speaker_volume = 80; /* mg_setting_parameter_speaker_volume, percent */
 static uint32_t g_last_batt_ms = 0;
 static uint32_t g_last_buf_upd_ms = 0;
 static uint32_t g_state_since_ms = 0;
@@ -980,7 +981,18 @@ static void ctrl_q_flush(void) {
 
 static uint32_t g_sbc_ok = 0;
 static uint32_t g_sbc_err = 0;
-static uint8_t g_sbc_pack[16384];
+static uint8_t g_sbc_pack[65536];
+/* --dump-uplink: a copy of each Data notification, for a check with a reference decoder. */
+static int g_uplink_dump_fd = -1;
+static void uplink_dump(const uint8_t *data, uint16_t len) {
+    if (g_uplink_dump_fd < 0) return;
+    uint8_t h[2] = { (uint8_t)(len & 0xff), (uint8_t)(len >> 8) };
+    if (write(g_uplink_dump_fd, h, 2) != 2 || (len && write(g_uplink_dump_fd, data, len) != (ssize_t)len)) {
+        printf("[!] Uplink dump write failed, dump stopped\n");
+        close(g_uplink_dump_fd);
+        g_uplink_dump_fd = -1;
+    }
+}
 static size_t g_sbc_pack_len = 0;
 static uint32_t g_sbc_pack_last_ms = 0;
 static bool g_pending_stop_mic = false;
@@ -1014,13 +1026,18 @@ static void flush_sbc_pack(void) {
         return;
     }
     /* Per mgcommands.h line 158: live audio notifications MUST contain whole codec frames only! */
-    const size_t frame_sz = 36; /* SBC 16kHz mono bitpool=14 (13 frames = 468B = 104ms audio/packet!) */
+    const size_t frame_sz = GLASS_SBC_FRAME_BYTES;
     if (g_sbc_pack_len < frame_sz) {
         if (!g_pending_stop_mic) return;
         g_sbc_pack_len = 0;
         return;
     }
-    size_t max_bytes = (g_sbc_pack_len > 468) ? 468 : g_sbc_pack_len;
+    /* A notification holds ATT_MTU - 3 bytes at most. BTstack cuts a longer
+     * value with no error, and the cut puts a part of a frame at the end.
+     * An iPhone link has MTU 185: 5 frames (180 bytes) for each notification. */
+    size_t mtu_payload = (g_att_mtu > 3) ? (size_t)(g_att_mtu - 3) : 0;
+    size_t cap = (mtu_payload < 468) ? mtu_payload : 468;
+    size_t max_bytes = (g_sbc_pack_len > cap) ? cap : g_sbc_pack_len;
     size_t chunk = (max_bytes / frame_sz) * frame_sz;
     if (chunk == 0) return;
     int err = att_server_notify(g_con_handle,
@@ -1028,6 +1045,7 @@ static void flush_sbc_pack(void) {
                                 g_sbc_pack, (uint16_t)chunk);
     if (err == ERROR_CODE_SUCCESS) {
         g_sbc_ok++;
+        uplink_dump(g_sbc_pack, (uint16_t)chunk);
         g_sbc_pack_len -= chunk;
         if (g_sbc_pack_len > 0) {
             memmove(g_sbc_pack, g_sbc_pack + chunk, g_sbc_pack_len);
@@ -1043,6 +1061,24 @@ static void flush_sbc_pack(void) {
             g_tx_can_send_requested = true;
             att_server_request_can_send_now_event(g_con_handle);
         }
+    }
+}
+
+/* ---- Owner-only gate (mgcommands.h, "Token proof") ----------------------
+ * The Control gate refuses each command before the token proof. These
+ * helpers add the protocol error reply and guard the capture that the
+ * device starts itself (a tap), which sends audio to the connected central. */
+static bool mg_owner_ok(void) {
+    return g_con_handle != HCI_CON_HANDLE_INVALID && mgtp_matched(&g_proof);
+}
+
+static void mg_refuse(uint8_t cmd) {
+    /* [mg_command_error, cmd, mg_error_data_code, proof_required (u16 LE)] */
+    const uint8_t err[5] = { 25, cmd, 1, 6, 0 };
+    printf("[!] MG cmd=0x%02x refused: token proof not matched\n", cmd);
+    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+        ctrl_q_push(err, sizeof(err), "error(proof_required)");
+        ctrl_q_flush();
     }
 }
 
@@ -1077,6 +1113,10 @@ static void ble_request_idle_link(void) {
 
 static void start_mic_streaming(void) {
     if (glass_audio_is_capturing()) return;
+    if (!mg_owner_ok()) {
+        printf("[!] Mic start refused: token proof not matched\n");
+        return;
+    }
     ble_request_fast_link("mic_start");
     if (g_pending_stop_mic && g_sbc_pack_len > 0) {
         /* Finish draining the previous turn cleanly before starting a new one */
@@ -1089,9 +1129,10 @@ static void start_mic_streaming(void) {
     g_sbc_pack_last_ms = now_ms();
     /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
      * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
-    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
+    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, GLASS_SBC_FRAME_BYTES, 0, 0x40, 0x1f };
+    uplink_dump(NULL, 0); /* a record of length 0 starts each turn */
     if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 36B)");
+        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC)");
         ctrl_q_flush();
     }
     glass_audio_start_capture(on_mic_sbc_frame);
@@ -1309,10 +1350,17 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             printf("[*] MG Control write (%u bytes), cmd=0x%02x\n",
                    buffer_size, buffer_size > 0 ? buffer[0] : 0xff);
             if (buffer_size < 1) return 0;
+            /* Debug: the bytes of each write, but not the session (0x89) and
+             * not the token proof (34). */
+            if (buffer[0] != 0x89 && buffer[0] != 34) {
+                printf("[*] MG Control bytes:");
+                for (uint16_t di = 0; di < buffer_size && di < 48; di++) printf(" %02x", buffer[di]);
+                printf("\n");
+            }
             /* Security gate: only status(10), token_proof(34), and session(0x89, internally gated)
              * are allowed before token proof matches. Blocks unauthenticated mic/audio/video/HUD access. */
             if (buffer[0] != 10 && buffer[0] != 34 && buffer[0] != 0x89 && !mgtp_matched(&g_proof)) {
-                printf("[!] Rejected unauthenticated MG cmd=0x%02x (token_proof required)\n", buffer[0]);
+                mg_refuse(buffer[0]);
                 return 0;
             }
             if (buffer[0] == 1) { /* mg_command_start_mic */
@@ -1418,10 +1466,50 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 if (mgtp_matched(&g_proof)) {
                     set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
                 }
+            } else if (buffer_size >= 2 && buffer[0] == 63) { /* mg_command_get_settings */
+                /* mgcommands.h: the answer is [get_settings, (parameter, value)...].
+                 * "Clients read it [speaker_volume] with get_settings at connect". */
+                uint8_t ans[32];
+                uint16_t al = 0;
+                bool unknown = false;
+                ans[al++] = 63;
+                for (uint16_t gi = 1; gi < buffer_size && al + 3 <= sizeof(ans); gi++) {
+                    uint8_t prm = buffer[gi];
+                    if (prm == 0) {         /* spec_version: MG_SPEC_VERSION */
+                        ans[al++] = 0; ans[al++] = 1;
+                    } else if (prm == 2) {  /* push_to_talk_enabled */
+                        ans[al++] = 2; ans[al++] = g_ptt_enabled ? 1 : 0;
+                    } else if (prm == 7) {  /* audio_codec: mg_data_type_audio_sbc */
+                        ans[al++] = 7; ans[al++] = 1;
+                    } else if (prm == 10) { /* speaker_volume, percent */
+                        ans[al++] = 10; ans[al++] = g_speaker_volume;
+                    } else if (prm == 13) { /* capture_sample_rate: 16000 Hz, u16 LE */
+                        ans[al++] = 13; ans[al++] = 0x80; ans[al++] = 0x3e;
+                    } else if (prm == 14) { /* capture_bitrate_kbps: frame bytes each 8 ms */
+                        ans[al++] = 14; ans[al++] = GLASS_SBC_FRAME_BYTES; ans[al++] = 0;
+                    } else {
+                        unknown = true;
+                        break;
+                    }
+                }
+                if (al > 1) {
+                    ctrl_q_push(ans, al, "get_settings answer");
+                }
+                if (unknown) {
+                    /* [mg_command_error, cmd, mg_error_data_code, unsupported (u16 LE)] */
+                    const uint8_t uerr[5] = { 25, 63, 1, 1, 0 };
+                    ctrl_q_push(uerr, sizeof(uerr), "error(unsupported)");
+                }
+                ctrl_q_flush();
+                printf("[+] MG get_settings answered (%u B, unknown=%d)\n", al, unknown ? 1 : 0);
             } else if (buffer_size >= 3 && buffer[0] == 65) { /* mg_command_set_settings */
                 printf("[*] MG set_settings raw (%u B):", buffer_size);
                 for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
                 printf("\n");
+                if (buffer[1] == 10) { /* speaker_volume */
+                    g_speaker_volume = buffer[2];
+                    printf("[+] MG set_settings: speaker_volume=%u\n", g_speaker_volume);
+                }
                 if (buffer[1] == 2) { /* push_to_talk_enabled */
                     g_ptt_enabled = (buffer[2] != 0);
                     printf("[+] MG set_settings: push_to_talk_enabled=%d\n", g_ptt_enabled ? 1 : 0);
@@ -1560,6 +1648,8 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             g_av_need_ident = false;
             mgtp_reset(&g_proof);
             ctrl_q_clear();
+            if (glass_audio_is_capturing()) glass_audio_stop_capture();
+            if (glass_audio_is_playing()) glass_audio_stop_playback();
             glass_video_stop();
             if (g_power_save) {
                 set_hud_state(HUD_STATE_ADVERTISING, "POWER SAVE");
@@ -1752,6 +1842,31 @@ int main(int argc, char **argv) {
             g_hud_enabled = false;
         } else if (strcmp(argv[i], "--sdk-token") == 0 && i + 1 < argc) {
             strncpy(g_sdk_token, argv[++i], sizeof(g_sdk_token) - 1);
+        } else if (strcmp(argv[i], "--sdk-token-file") == 0 && i + 1 < argc) {
+            /* Read the token from a file, then delete the file. The token is
+             * then not in the process arguments (ps, /proc/<pid>/cmdline). */
+            const char *tok_path = argv[++i];
+            FILE *tf = fopen(tok_path, "r");
+            if (tf) {
+                if (fgets(g_sdk_token, sizeof(g_sdk_token), tf)) {
+                    g_sdk_token[strcspn(g_sdk_token, "\r\n")] = '\0';
+                }
+                fclose(tf);
+            } else {
+                perror("[-] --sdk-token-file: open failed");
+            }
+            unlink(tok_path);
+        } else if (strcmp(argv[i], "--dump-uplink") == 0 && i + 1 < argc) {
+            /* Records: uint16 LE length, then the bytes of one Data notification. */
+            g_uplink_dump_fd = open(argv[++i], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            printf("[*] Uplink dump %s\n", g_uplink_dump_fd >= 0 ? "on" : "FAILED to open");
+        } else if (strcmp(argv[i], "--mic-gain") == 0 && i + 1 < argc) {
+            /* A unit with a quiet microphone path needs more than the default 6. */
+            glass_audio_set_mic_gain(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--no-avatar-sync") == 0) {
+            /* Skip the avatar download. It sends megabytes through the
+             * device session and uses the BLE link that the voice needs. */
+            g_av_synced_once = true;
         } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
             run_seconds = atoi(argv[++i]);
         }
