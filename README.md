@@ -180,7 +180,7 @@ rm -rf build/classes build/dex build/unsigned.apk build/aligned.apk
 mkdir -p build/classes build/dex
 javac -source 8 -target 8 -bootclasspath "$PLAT" -d build/classes src/com/glasshack/muse/*.java
 "$BT/d8" --lib "$PLAT" --min-api 19 --output build/dex $(find build/classes -name '*.class')
-"$BT/aapt" package -f -M AndroidManifest.xml -I "$PLAT" -F build/unsigned.apk
+"$BT/aapt" package -f -M AndroidManifest.xml -S res -I "$PLAT" -F build/unsigned.apk
 cd build/dex && "$BT/aapt" add ../unsigned.apk classes.dex && cd ../..
 "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
 "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out MuseAvatar.apk build/aligned.apk
