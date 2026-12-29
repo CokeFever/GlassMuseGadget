@@ -33,7 +33,7 @@ cat > "$HOOK" <<'EOF'
     if [ -x /data/local/tmp/glass_muse ]; then
         service call bluetooth_manager 8 >/dev/null 2>&1 || true
         sleep 1
-        am start -n com.glasshack.muse/.AvatarActivity >/dev/null 2>&1 || true
+        am start -n app.ixo.GlassMuseGadget/.AvatarActivity >/dev/null 2>&1 || true
         sleep 1
         /system/xbin/setsid /system/xbin/nohup /data/local/tmp/glass_muse --no-hud --timeout 0 > /data/local/tmp/glass_muse.log 2>&1 </dev/null &
     fi

@@ -55,7 +55,7 @@ Why root is required:
 |      |-- UDP 127.0.0.1:49998 (40 ms batched 16 kHz PCM) -----------+  |
 |      |-- UDP 127.0.0.1:49997 (RGB565 frames from h264/vp8) --------+  |
 |                                                                    v  |
-|  MuseAvatar.apk (com.glasshack.muse/.AvatarActivity, hw-accelerated)  |
+|  MuseAvatar.apk (app.ixo.GlassMuseGadget/.AvatarActivity, hw-accel)   |
 |    - 3-layer FrameLayout:                                             |
 |        1. Back:   WaveView (symmetric left/right translucent auras)   |
 |        2. Middle: TextureView (30 FPS looping idle/working MP4)       |
@@ -178,7 +178,7 @@ BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
 PLAT=$(ls -d "$SDK/platforms/"* | sort -V | tail -n 1)/android.jar
 rm -rf build/classes build/dex build/unsigned.apk build/aligned.apk
 mkdir -p build/classes build/dex
-javac -source 8 -target 8 -bootclasspath "$PLAT" -d build/classes src/com/glasshack/muse/*.java
+javac -source 8 -target 8 -bootclasspath "$PLAT" -d build/classes src/app/ixo/GlassMuseGadget/*.java build/gen/app/ixo/GlassMuseGadget/R.java
 "$BT/d8" --lib "$PLAT" --min-api 19 --output build/dex $(find build/classes -name '*.class')
 "$BT/aapt" package -f -M AndroidManifest.xml -S res -I "$PLAT" -F build/unsigned.apk
 cd build/dex && "$BT/aapt" add ../unsigned.apk classes.dex && cd ../..
@@ -210,7 +210,7 @@ When `/data/local/tmp/glass_muse_creds.bin` does not exist yet (`set_up=0`):
 ```bash
 # Disable Android Bluetooth and launch HUD
 "$ADB" shell "service call bluetooth_manager 8"
-"$ADB" shell "am start -n com.glasshack.muse/.AvatarActivity"
+"$ADB" shell "am start -n app.ixo.GlassMuseGadget/.AvatarActivity"
 
 # Run glass_muse with YOUR personal SDK token
 "$ADB" shell "/data/local/tmp/glass_muse --no-hud --sdk-token YOUR_MGST_TOKEN_HERE"

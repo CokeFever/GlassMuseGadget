@@ -1,4 +1,4 @@
-package com.glasshack.muse;
+package app.ixo.GlassMuseGadget;
 
 import android.graphics.Bitmap;
 import android.graphics.Color;

@@ -26,7 +26,7 @@ service call bluetooth_manager 8 >/dev/null 2>&1 || true
 sleep 1
 
 echo "[*] Launching MuseAvatar HUD..."
-am start -n com.glasshack.muse/.AvatarActivity >/dev/null 2>&1 || true
+am start -n app.ixo.GlassMuseGadget/.AvatarActivity >/dev/null 2>&1 || true
 sleep 1
 
 echo "[*] Starting glass_muse --no-hud (timeout=${TIMEOUT}s, creds=$([ -f "$CREDS" ] && echo ok || echo none))..."
