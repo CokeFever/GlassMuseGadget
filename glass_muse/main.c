@@ -1867,6 +1867,14 @@ int main(int argc, char **argv) {
         ioctl(g_btn_fd, EVIOCGRAB, 0);
         close(g_btn_fd);
     }
+    if (g_cmd_udp_fd >= 0) {
+        close(g_cmd_udp_fd);
+        g_cmd_udp_fd = -1;
+    }
+    if (g_udp_fd >= 0) {
+        close(g_udp_fd);
+        g_udp_fd = -1;
+    }
     printf("[*] glass_muse exited cleanly.\n");
     return 0;
 }

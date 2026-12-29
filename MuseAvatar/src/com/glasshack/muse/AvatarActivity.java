@@ -96,6 +96,9 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     private Thread mUdpThread;
     private Thread mAudioThread;
     private Thread mVideoThread;
+    private volatile DatagramSocket mUdpSock;
+    private volatile DatagramSocket mAudioSock;
+    private volatile DatagramSocket mVideoSock;
     private PowerManager.WakeLock mWakeLock;
     private static final String ACTION_ON_HEAD_STATE =
         "com.google.android.glass.action.ON_HEAD_STATE_CHANGED";
@@ -333,7 +336,6 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         loadCustomAvatar(true);
-        registerReceiver(mOnHeadReceiver, new IntentFilter(ACTION_ON_HEAD_STATE));
         updateAvatarVideo();
         if (intent != null && intent.getBooleanExtra("play_test_wav", false)) {
             playWavFile("/data/local/tmp/play_decoded.wav");
@@ -345,9 +347,22 @@ public class AvatarActivity extends Activity implements SensorEventListener {
             @Override
             public void run() {
                 try {
-                    MediaPlayer mp = new MediaPlayer();
+                    final MediaPlayer mp = new MediaPlayer();
                     mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
                     mp.setDataSource(path);
+                    mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                        @Override
+                        public void onCompletion(MediaPlayer player) {
+                            try { player.release(); } catch (Exception ignored) {}
+                        }
+                    });
+                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                        @Override
+                        public boolean onError(MediaPlayer player, int what, int extra) {
+                            try { player.release(); } catch (Exception ignored) {}
+                            return true;
+                        }
+                    });
                     mp.prepare();
                     mp.start();
                 } catch (Exception ignored) {}
@@ -462,14 +477,20 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 DatagramSocket sock = null;
                 try {
                     sock = new DatagramSocket(49999);
+                    sock.setSoTimeout(500);
+                    mUdpSock = sock;
                     byte[] buf = new byte[256];
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     while (mRunning) {
-                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                        sock.receive(pkt);
+                        try {
+                            pkt.setLength(buf.length);
+                            sock.receive(pkt);
+                        } catch (SocketTimeoutException to) {
+                            continue;
+                        }
                         String s = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8").trim();
                         if (s.equals("RELOAD")) {
                             loadCustomAvatar(true);
-        registerReceiver(mOnHeadReceiver, new IntentFilter(ACTION_ON_HEAD_STATE));
                             continue;
                         }
                         String[] parts = s.split("\\|", 3);
@@ -483,6 +504,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    mUdpSock = null;
                     if (sock != null) sock.close();
                 }
             }
@@ -512,6 +534,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     sock = new DatagramSocket(49998);
                     sock.setReceiveBufferSize(262144);
                     sock.setSoTimeout(300);
+                    mAudioSock = sock;
 
                     byte[] pktBuf = new byte[4096];
                     DatagramPacket pkt = new DatagramPacket(pktBuf, pktBuf.length);
@@ -602,6 +625,7 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    mAudioSock = null;
                     if (sock != null) sock.close();
                     if (track != null) {
                         try { track.stop(); track.release(); } catch (Exception ignored) {}
@@ -619,23 +643,34 @@ public class AvatarActivity extends Activity implements SensorEventListener {
                 try {
                     sock = new DatagramSocket(49997);
                     sock.setReceiveBufferSize(131072);
+                    sock.setSoTimeout(500);
+                    mVideoSock = sock;
                     byte[] pktBuf = new byte[65507];
+                    DatagramPacket pkt = new DatagramPacket(pktBuf, pktBuf.length);
+                    Bitmap reuseBm = null;
                     while (mRunning) {
-                        DatagramPacket pkt = new DatagramPacket(pktBuf, pktBuf.length);
-                        sock.receive(pkt);
+                        try {
+                            pkt.setLength(pktBuf.length);
+                            sock.receive(pkt);
+                        } catch (SocketTimeoutException to) {
+                            continue;
+                        }
                         int len = pkt.getLength();
                         if (len < 10 || pktBuf[0] != 'V' || pktBuf[1] != 'R') continue;
                         int vw = (pktBuf[2] & 0xff) | ((pktBuf[3] & 0xff) << 8);
                         int vh = (pktBuf[4] & 0xff) | ((pktBuf[5] & 0xff) << 8);
                         int need = 8 + vw * vh * 2;
                         if (vw < 16 || vh < 16 || vw > 240 || vh > 240 || len < need) continue;
-                        Bitmap bm = Bitmap.createBitmap(vw, vh, Bitmap.Config.RGB_565);
-                        bm.copyPixelsFromBuffer(ByteBuffer.wrap(pktBuf, 8, vw * vh * 2));
-                        mVideoFrame = bm;
+                        if (reuseBm == null || reuseBm.getWidth() != vw || reuseBm.getHeight() != vh) {
+                            reuseBm = Bitmap.createBitmap(vw, vh, Bitmap.Config.RGB_565);
+                        }
+                        reuseBm.copyPixelsFromBuffer(ByteBuffer.wrap(pktBuf, 8, vw * vh * 2));
+                        mVideoFrame = reuseBm;
                         mLastVideoMs = System.currentTimeMillis();
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    mVideoSock = null;
                     if (sock != null) sock.close();
                 }
             }
@@ -647,6 +682,9 @@ public class AvatarActivity extends Activity implements SensorEventListener {
     @Override
     protected void onPause() {
         mRunning = false;
+        if (mUdpSock != null) { try { mUdpSock.close(); } catch (Exception ignored) {} }
+        if (mAudioSock != null) { try { mAudioSock.close(); } catch (Exception ignored) {} }
+        if (mVideoSock != null) { try { mVideoSock.close(); } catch (Exception ignored) {} }
         if (mSensorMgr != null) {
             mSensorMgr.unregisterListener(this);
         }
