@@ -75,6 +75,7 @@ static uint8_t g_mg_status_step = 0;
 static bool g_hud_enabled = true;
 static bool g_ptt_enabled = true;
 static bool g_power_save = false;
+static bool g_mic_lc3 = false;
 static uint8_t g_speaker_volume = 80; /* mg_setting_parameter_speaker_volume, percent */
 static uint32_t g_last_batt_ms = 0;
 static uint32_t g_last_buf_upd_ms = 0;
@@ -1015,7 +1016,7 @@ static void flush_sbc_pack(void) {
         return;
     }
     /* Per mgcommands.h line 158: live audio notifications MUST contain whole codec frames only! */
-    const size_t frame_sz = 36; /* SBC 16kHz mono bitpool=14 (13 frames = 468B = 104ms audio/packet!) */
+    const size_t frame_sz = g_mic_lc3 ? 40 : 36; /* LC3=40B(10ms) or SBC=36B(8ms, bitpool=14) */
     if (g_sbc_pack_len < frame_sz) {
         if (!g_pending_stop_mic) return;
         g_sbc_pack_len = 0;
@@ -1090,14 +1091,24 @@ static void start_mic_streaming(void) {
     g_sbc_pack_len = 0;
     g_pending_stop_mic = false;
     g_sbc_pack_last_ms = now_ms();
-    /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
-     * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
-    const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
-    if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
-        ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 36B)");
-        ctrl_q_flush();
+    if (g_mic_lc3) {
+        /* cmd=8, type=LC3(19), rate=16000(u16 LE), ch=1, frame_bytes=40(u16 LE), frame_us=10000(u16 LE) */
+        const uint8_t dt_lc3[9] = { 8, 19, 0x80, 0x3e, 1, 40, 0, 0x10, 0x27 };
+        if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+            ctrl_q_push(dt_lc3, sizeof(dt_lc3), "change_data_type(LC3 40B)");
+            ctrl_q_flush();
+        }
+        glass_audio_start_capture_codec(GLASS_AUDIO_CODEC_LC3, on_mic_sbc_frame);
+    } else {
+        /* Official 9-byte change_data_type format (zephyr/src/mg_codec.c):
+         * cmd=8, type=SBC(1), rate=16000(u16 LE), ch=1, frame_bytes=36(u16 LE), frame_us=8000(u16 LE) */
+        const uint8_t dt_sbc[9] = { 8, 1, 0x80, 0x3e, 1, 36, 0, 0x40, 0x1f };
+        if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
+            ctrl_q_push(dt_sbc, sizeof(dt_sbc), "change_data_type(SBC 36B)");
+            ctrl_q_flush();
+        }
+        glass_audio_start_capture(on_mic_sbc_frame);
     }
-    glass_audio_start_capture(on_mic_sbc_frame);
 }
 
 static void stop_mic_streaming(void) {
@@ -1802,6 +1813,8 @@ int main(int argc, char **argv) {
             load_hcd = true;
         } else if (strcmp(argv[i], "--no-hud") == 0) {
             g_hud_enabled = false;
+        } else if (strcmp(argv[i], "--mic-lc3") == 0) {
+            g_mic_lc3 = true;
         } else if (strcmp(argv[i], "--sdk-token") == 0 && i + 1 < argc) {
             strncpy(g_sdk_token, argv[++i], sizeof(g_sdk_token) - 1);
         } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
