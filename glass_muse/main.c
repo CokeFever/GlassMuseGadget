@@ -1020,7 +1020,9 @@ static void flush_sbc_pack(void) {
         g_sbc_pack_len = 0;
         return;
     }
+    size_t mtu_cap = (g_att_mtu > 3) ? (size_t)(g_att_mtu - 3) : 20;
     size_t max_bytes = (g_sbc_pack_len > 468) ? 468 : g_sbc_pack_len;
+    if (max_bytes > mtu_cap) max_bytes = mtu_cap;
     size_t chunk = (max_bytes / frame_sz) * frame_sz;
     if (chunk == 0) return;
     int err = att_server_notify(g_con_handle,
@@ -1639,8 +1641,16 @@ static void poll_timer_handler(btstack_timer_source_t *ts) {
     uint32_t shown = mgls_prompt_seq(&g_setup);
     if (shown == 0) {
         g_up_sample = 0;
-    } else if (shown != g_prompt_shown && !g_btn_pressed) {
-        g_up_sample = shown;
+        if (g_is_set_up && g_btn_fd >= 0) {
+            release_glass_button();
+        }
+    } else {
+        if (g_btn_fd < 0) {
+            grab_glass_button_for_pairing();
+        }
+        if (shown != g_prompt_shown && !g_btn_pressed) {
+            g_up_sample = shown;
+        }
     }
     g_prompt_shown = shown;
 
