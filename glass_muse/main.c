@@ -75,6 +75,7 @@ static uint8_t g_mg_status_step = 0;
 static bool g_hud_enabled = true;
 static bool g_ptt_enabled = true;
 static bool g_power_save = false;
+static uint8_t g_speaker_volume = 80; /* mg_setting_parameter_speaker_volume, percent */
 static uint32_t g_last_batt_ms = 0;
 static uint32_t g_last_buf_upd_ms = 0;
 static uint32_t g_state_since_ms = 0;
@@ -1136,10 +1137,17 @@ static void release_glass_button(void) {
 }
 
 static void handle_single_tap(const char *src) {
+    uint32_t tap_ms = now_ms();
+    if (g_last_btn_down_ms != 0 && (tap_ms - g_last_btn_down_ms) < 450) {
+        /* Debounce accidental double-tap on both touchpad and mechanical shutter */
+        return;
+    }
+    g_last_btn_down_ms = tap_ms;
     if (mgls_prompt_seq(&g_setup) != 0) {
         enum mgls_press pr = mgls_press_key(&g_setup, MGLS_KEY_OTHER, g_up_sample);
         if (pr != MGLS_PRESS_NONE) {
             printf("[+] %s confirmed pairing (result=%d)!\n", src, (int)pr);
+            g_up_sample = 0;
         }
     } else if (g_con_handle != HCI_CON_HANDLE_INVALID && g_mg_ctrl_cccd) {
         if (glass_audio_is_capturing()) {
@@ -1235,12 +1243,6 @@ static void poll_glass_button(void) {
         if (ev.type == EV_KEY) {
             printf("[*] EV_KEY code=%u value=%d\n", ev.code, ev.value);
             if (ev.value == 1) {
-                uint32_t press_ms = now_ms();
-                if (g_last_btn_down_ms != 0 && (press_ms - g_last_btn_down_ms) < 350) {
-                    /* Ignore 2-stage mechanical shutter contact bounce */
-                    continue;
-                }
-                g_last_btn_down_ms = press_ms;
                 g_btn_pressed = 1;
                 handle_single_tap("Camera button");
             } else if (ev.value == 0) {
@@ -1420,10 +1422,50 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 if (mgtp_matched(&g_proof)) {
                     set_hud_state(HUD_STATE_CONNECTED_IDLE, "HOLD CAMERA BUTTON");
                 }
+            } else if (buffer_size >= 2 && buffer[0] == 63) { /* mg_command_get_settings (0x3f) */
+                uint8_t ans[64];
+                uint8_t al = 0;
+                bool unknown = false;
+                printf("[*] MG get_settings raw (%u B):", buffer_size);
+                for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
+                printf("\n");
+                ans[al++] = 63;
+                for (uint16_t gi = 1; gi < buffer_size && al + 3 <= sizeof(ans); gi++) {
+                    uint8_t prm = buffer[gi];
+                    if (prm == 0) {         /* spec_version */
+                        ans[al++] = 0; ans[al++] = 1;
+                    } else if (prm == 2) {  /* push_to_talk_enabled */
+                        ans[al++] = 2; ans[al++] = g_ptt_enabled ? 1 : 0;
+                    } else if (prm == 7) {  /* audio_codec: SBC(1) */
+                        ans[al++] = 7; ans[al++] = 1;
+                    } else if (prm == 10) { /* speaker_volume, percent */
+                        ans[al++] = 10; ans[al++] = g_speaker_volume;
+                    } else if (prm == 13) { /* capture_sample_rate: 16000 Hz, u16 LE */
+                        ans[al++] = 13; ans[al++] = 0x80; ans[al++] = 0x3e;
+                    } else if (prm == 14) { /* capture_frame_bytes: 36 B (bitpool=14) */
+                        ans[al++] = 14; ans[al++] = 36; ans[al++] = 0;
+                    } else {
+                        unknown = true;
+                        break;
+                    }
+                }
+                if (al > 1) {
+                    ctrl_q_push(ans, al, "get_settings answer");
+                }
+                if (unknown) {
+                    const uint8_t uerr[5] = { 25, 63, 1, 1, 0 }; /* error(unsupported) */
+                    ctrl_q_push(uerr, sizeof(uerr), "error(unsupported)");
+                }
+                ctrl_q_flush();
+                printf("[+] MG get_settings answered (%u B, unknown=%d)\n", al, unknown ? 1 : 0);
             } else if (buffer_size >= 3 && buffer[0] == 65) { /* mg_command_set_settings */
                 printf("[*] MG set_settings raw (%u B):", buffer_size);
                 for (uint16_t i = 0; i < buffer_size; i++) printf(" %02x", buffer[i]);
                 printf("\n");
+                if (buffer[1] == 10) { /* speaker_volume */
+                    g_speaker_volume = buffer[2];
+                    printf("[+] MG set_settings: speaker_volume=%u\n", g_speaker_volume);
+                }
                 if (buffer[1] == 2) { /* push_to_talk_enabled */
                     g_ptt_enabled = (buffer[2] != 0);
                     printf("[+] MG set_settings: push_to_talk_enabled=%d\n", g_ptt_enabled ? 1 : 0);
